@@ -1,0 +1,83 @@
+{
+ "version": 1,
+ "updatedAt": 1797821104,
+ "conversations": [
+  {
+   "id": "sample-group-a",
+   "code": "00",
+   "name": "{{SAMPLE_GROUP_A_NAME}}",
+   "username": "{{SAMPLE_GROUP_A_ROOM}}",
+   "kind": "group"
+  },
+  {
+   "id": "sample-reply-group",
+   "code": "02",
+   "name": "{{REPLY_GROUP_NAME}}",
+   "username": "{{REPLY_ROOM_ID}}",
+   "kind": "group"
+  },
+  {
+   "id": "sample-contact-2",
+   "code": "04",
+   "name": ".",
+   "username": "{{SAMPLE_CONTACT_2_WXID}}",
+   "kind": "direct"
+  },
+  {
+   "id": "sample-contact-1",
+   "code": "03",
+   "name": "{{SAMPLE_CONTACT_1_NAME}}",
+   "username": "{{SAMPLE_CONTACT_1_WXID}}",
+   "kind": "direct"
+  },
+  {
+   "id": "sample-inbound-group",
+   "code": "01",
+   "name": "{{INBOUND_GROUP_NAME}}",
+   "username": "{{INBOUND_ROOM_ID}}",
+   "kind": "group"
+  },
+  {
+   "id": "sample-contact-4",
+   "code": "07",
+   "name": "{{SAMPLE_CONTACT_4_NAME}}",
+   "username": "{{SAMPLE_CONTACT_4_WXID}}",
+   "kind": "direct"
+  },
+  {
+   "id": "{{MAIN_DISPLAY_NAME}}",
+   "code": "08",
+   "name": "{{MAIN_DISPLAY_NAME}}",
+   "username": "{{MAIN_WXID}}",
+   "kind": "direct"
+  },
+  {
+   "id": "sample-contact-3",
+   "code": "05",
+   "name": "{{SAMPLE_CONTACT_3_NAME}}",
+   "username": "{{SAMPLE_CONTACT_3_WXID}}",
+   "kind": "direct"
+  },
+  {
+   "id": "sample-group-b",
+   "code": "06",
+   "name": "{{SAMPLE_GROUP_B_NAME}}",
+   "username": "{{SAMPLE_GROUP_B_ROOM}}",
+   "kind": "group"
+  },
+  {
+   "id": "sample-group-c",
+   "code": "10",
+   "name": "{{SAMPLE_GROUP_C_NAME}}",
+   "username": "{{SAMPLE_GROUP_C_ROOM}}",
+   "kind": "group"
+  },
+  {
+   "id": "sample-contact-5",
+   "code": "09",
+   "name": "{{SAMPLE_CONTACT_5_NAME}}",
+   "username": "{{SAMPLE_CONTACT_5_WXID}}",
+   "kind": "direct"
+  }
+ ]
+}

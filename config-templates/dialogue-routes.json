@@ -1,0 +1,12 @@
+{
+ "version": 1,
+ "updatedAt": 1797821104,
+ "routes": {
+  "100": {
+   "sessionId": "{{LEGACY_DIALOG_SESSION_ID}}"
+  },
+  "110": {
+   "sessionId": "{{MAIN_DIALOG_SESSION_ID}}"
+  }
+ }
+}

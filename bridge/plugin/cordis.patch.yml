@@ -1,0 +1,27 @@
+# wechat-bridge bundle patch: inserts one host-only row.
+# 运行时配置全部写在这里；改完 bridge/plugin/cordis.patch.yml 后需重装/重新启用 bundle
+# （或用 plugin_manager set_plugin enabled:true 触发重载）。详见 bridge/README.md。
+- insert:
+    - id: wechat-bridge
+      name: wechat-bridge
+      config:
+        sessionId: {{LEGACY_DIALOG_SESSION_ID}}
+        groupName: {{INBOUND_GROUP_NAME}}
+        roomId: {{INBOUND_ROOM_ID}}
+        selfWxid: {{MAIN_WXID}}
+        account: {{MAIN_DB_ACCOUNT}}
+        pythonExe: {{PYTHON_EXE}}
+        workerScript: {{WORKSPACE_ROOT}}\bridge\worker\wechat_worker.py
+        stateDir: {{WORKSPACE_ROOT}}\bridge\state
+        logDir: {{WORKSPACE_ROOT}}\bridge\logs
+        workspaceRoot: {{WORKSPACE_ROOT}}
+        allowedRoots:
+          - {{WORKSPACE_ROOT}}
+        chunkChars: 1800
+        maxFilesPerCall: 10
+        maxFileMB: 200
+        workerPollSeconds: 1.5
+        sendTimeoutMs: 300000
+        fileSendTimeoutMs: 360000
+        toolTimeoutMs: 900000
+        enableTurnMirror: true

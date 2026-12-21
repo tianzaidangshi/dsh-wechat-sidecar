@@ -1,0 +1,26 @@
+{
+ "version": 1,
+ "sources": [
+  {
+   "id": "wechat-inbox",
+   "path": "{{WORKSPACE_ROOT}}\\content\\wechat-dock\\inbox",
+   "role": "inbox-writable",
+   "recursive": false,
+   "enabled": true
+  },
+  {
+   "id": "dsh-attachments",
+   "path": "{{DSH_HOME}}\\attachments\\v1",
+   "role": "dsh-attachment",
+   "recursive": true,
+   "enabled": true
+  },
+  {
+   "id": "user-library",
+   "path": "{{WORKSPACE_ROOT}}\\微信附件库",
+   "role": "user-library",
+   "recursive": true,
+   "enabled": true
+  }
+ ]
+}

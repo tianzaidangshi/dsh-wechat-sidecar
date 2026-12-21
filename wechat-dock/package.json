@@ -1,0 +1,25 @@
+{
+  "name": "dsh-wechat-dock",
+  "version": "0.1.0",
+  "description": "DSH 右下角微信小窗：只读同步「{{SAMPLE_GROUP_A_NAME}}」群，文字消息经微信窗口发送，适配 wallpaper-engine 浮层。",
+  "type": "module",
+  "main": "index.js",
+  "icon": "./icon.png",
+  "keywords": ["dsh", "dsh-plugin", "wechat", "dock"],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": ["@deepseek-ai/dsh-client-runtime"],
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}
