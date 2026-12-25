@@ -1,0 +1,54 @@
+{
+  "schema": 4,
+  "revision": 0,
+  "createdAt": "1970-01-01T00:00:00Z",
+  "updatedAt": "1970-01-01T00:00:00Z",
+  "dialogs": {
+    "1": {
+      "code": 1,
+      "sessionId": "{{SESSION_ID_FOR_DIALOG_1}}",
+      "titleBase": "{{DIALOG_1_TITLE}}",
+      "status": "active",
+      "kind": "normal",
+      "generation": 1,
+      "titleStatus": "pending",
+      "createdAt": "1970-01-01T00:00:00Z",
+      "updatedAt": "1970-01-01T00:00:00Z",
+      "activatedAt": "1970-01-01T00:00:00Z"
+    }
+  },
+  "conversations": {
+    "1": {
+      "id": 1,
+      "accountId": "main",
+      "username": "{{INBOUND_ROOM_ID}}",
+      "name": "{{INBOUND_GROUP_NAME}}",
+      "kind": "group",
+      "status": "active",
+      "createdAt": "1970-01-01T00:00:00Z"
+    }
+  },
+  "tombstones": {},
+  "accounts": {
+    "main": {
+      "id": "main",
+      "wxid": "{{MAIN_WXID}}",
+      "dbAccount": "{{MAIN_DB_ACCOUNT}}",
+      "label": "{{MAIN_DISPLAY_NAME}}",
+      "authorized": true,
+      "enabled": true,
+      "logged": true,
+      "updatedAt": "1970-01-01T00:00:00Z"
+    },
+    "{{SECOND_ACCOUNT_ID}}": {
+      "id": "{{SECOND_ACCOUNT_ID}}",
+      "wxid": "{{SECOND_WXID}}",
+      "dbAccount": "{{SECOND_DB_ACCOUNT}}",
+      "label": "{{SECOND_DISPLAY_NAME}}",
+      "authorized": false,
+      "enabled": false,
+      "logged": false,
+      "updatedAt": "1970-01-01T00:00:00Z"
+    }
+  }
+}

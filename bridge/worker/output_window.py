@@ -66,10 +66,59 @@ def list_weixin_windows():
     return out
 
 
-def find_chat_window(target=TARGET, room=ROOM):
-    """找主号为 room 开的独立聊天窗。新窗 UIA 是空壳时只热激活可访问性树，不聚焦/不点击。"""
+def account_head_name(hwnd):
+    """只读取得某个微信主窗左下角当前登录账号的显示名；用于同名多开时按账号绑定，绝不按窗口标题猜。"""
+    import uiautomation as auto
+    from wechatauto.uia_driver import WeChatUIA
+    u = WeChatUIA(hwnd=hwnd, timeout=4.0)
+    try:
+        u.ensure_materialized(timeout=4.0)
+    except Exception:
+        pass
+    root = auto.ControlFromHandle(hwnd)
+    found = []
+
+    def walk(c, d=0):
+        if found or d > 22:
+            return
+        try:
+            if str(getattr(c, "ClassName", "")).endswith("ContactHeadView"):
+                nm = str(getattr(c, "Name", "") or "").strip()
+                if nm:
+                    found.append(nm)
+                return
+            for k in c.GetChildren():
+                walk(k, d + 1)
+        except Exception:
+            pass
+
+    walk(root)
+    return found[0] if found else ""
+
+
+def find_account_main_window(account_label):
+    """按当前显示的账号名找唯一主窗，返回 {hwnd,pid,label}；找不到或重名时失败，不随便选第一个。"""
+    matches = []
+    for w in list_weixin_windows():
+        if not (w["visible"] and w["title"] == "微信" and w["class"] == "Qt51514QWindowIcon"):
+            continue
+        try:
+            nm = account_head_name(w["hwnd"])
+            if nm == account_label:
+                matches.append({"hwnd": int(w["hwnd"]), "pid": int(w["pid"]), "label": nm})
+        except Exception:
+            continue
+    if len(matches) != 1:
+        raise RuntimeError("账号「%s」的主窗匹配到 %d 个，拒绝绑定同名/未知窗口" % (account_label, len(matches)))
+    return matches[0]
+
+
+def find_chat_window(target=TARGET, room=ROOM, pid=None):
+    """找指定账号（pid）为 room 开的独立聊天窗。新窗 UIA 是空壳时只热激活可访问性树，不聚焦/不点击。"""
     from wechatauto.uia_driver import WeChatUIA
     for w in list_weixin_windows():
+        if pid is not None and int(w["pid"]) != int(pid):
+            continue
         if not (w["visible"] and w["title"] == target and not w["iconic"]):
             continue
         try:
@@ -186,7 +235,7 @@ def _park_window(hwnd, target, log=None):
     return AppView(hwnd=hwnd).desktop.number
 
 
-def _reopen_independent(target=TARGET, room=ROOM, log=None):
+def _reopen_independent(target=TARGET, room=ROOM, log=None, pid=None):
     """在独立窗缺失时通过主窗会话列表右键菜单重开；成功返回新 hwnd，否则抛错。"""
     import win32gui
     import uiautomation as auto
@@ -194,9 +243,11 @@ def _reopen_independent(target=TARGET, room=ROOM, log=None):
 
     pids = _weixin_pids()
     allw = list_weixin_windows()
-    mains = [w for w in allw if w["pid"] in pids and w["title"] == "微信" and w["class"] == "Qt51514QWindowIcon"]
+    mains = [w for w in allw if w["pid"] in pids and w["title"] == "微信" and w["class"] == "Qt51514QWindowIcon" and (pid is None or int(w["pid"]) == int(pid))]
     if not mains:
-        raise RuntimeError("找不到主号微信主窗（标题「微信」），无法自动重开输出窗")
+        raise RuntimeError("找不到指定账号的微信主窗，无法自动重开输出窗")
+    if len(mains) != 1:
+        raise RuntimeError("匹配到多个微信主窗，拒绝猜测账号")
     main = mains[0]["hwnd"]
     u = _u32()
     pt = wt.POINT()
@@ -259,7 +310,7 @@ def _reopen_independent(target=TARGET, room=ROOM, log=None):
         deadline = time.time() + 8.0
         while time.time() < deadline:
             time.sleep(0.4)
-            found = find_chat_window(target, room)
+            found = find_chat_window(target, room, pid=pid)
             if found:
                 return found["hwnd"]
         raise RuntimeError("点击「独立窗口显示」后 8 秒内没有出现标题为「%s」的独立窗" % target)
@@ -273,13 +324,14 @@ def _reopen_independent(target=TARGET, room=ROOM, log=None):
         _restore_foreground_and_cursor(prev_fg, cursor)
 
 
-def _write_status(info):
+def _write_status(info, status_path=None):
     try:
-        STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = str(STATUS_FILE) + ".tmp-%d" % os.getpid()
+        target_status = Path(status_path) if status_path else STATUS_FILE
+        target_status.parent.mkdir(parents=True, exist_ok=True)
+        tmp = str(target_status) + ".tmp-%d" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(info, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, STATUS_FILE)
+        os.replace(tmp, target_status)
     except Exception:
         pass
 
@@ -288,27 +340,30 @@ def _public(info):
     return {k: v for k, v in info.items() if k not in ("u", "w")}
 
 
-def ensure_output_window(target=TARGET, room=ROOM, recover=True, log=None):
+def ensure_output_window(target=TARGET, room=ROOM, recover=True, log=None, pid=None, status_path=None, account_id=None):
     """确保独立输出窗可用且只停在桌面二。
 
     已带 NOACTIVATE|APPWINDOW 且在桌面二的窗：只读检查，不改样式、不切桌面。
     普通新窗/手动重开的窗：用 pyvda 直接移到桌面二，再同时施加双标志。
     缺失且 recover=True 才走 GUI 自动重开（仅这一刻可能短暂调出主窗），重开后同样只停桌面二。
     """
-    info = {"at": _utc_now(), "ok": False, "target": target, "room": room, "hwnd": None, "recovered": False,
+    if status_path is None and account_id and account_id != "main":
+        status_path = STATUS_FILE.with_name("output-window-status-%s.json" % account_id)
+    info = {"at": _utc_now(), "ok": False, "target": target, "room": room, "hwnd": None, "recovered": False, "accountId": account_id,
+            "pid": pid,
             "style_fixed": False, "exstyle": None, "desk": OUTPUT_DESKTOP_INDEX, "desktop_number": OUTPUT_DESKTOP_INDEX + 1, "error": None}
-    found = find_chat_window(target, room)
+    found = find_chat_window(target, room, pid=pid)
     if found is None and recover:
         try:
             if log:
                 log("独立输出窗缺失，开始自动重开")
-            hwnd = _reopen_independent(target, room, log=log)
+            hwnd = _reopen_independent(target, room, log=log, pid=pid)
             info["recovered"] = True
             time.sleep(0.5)
             # 新窗是普通样式；直接程序化移到桌面二并同时加 NOACTIVATE|APPWINDOW，不切当前桌面。
             _park_window(hwnd, target, log=log)
             time.sleep(0.3)
-            found = find_chat_window(target, room)
+            found = find_chat_window(target, room, pid=pid)
         except Exception as ex:
             info["error"] = "自动重开输出窗失败：%s" % str(ex)[:300]
             if log:
@@ -316,7 +371,7 @@ def ensure_output_window(target=TARGET, room=ROOM, recover=True, log=None):
     if found is None:
         if not info["error"]:
             info["error"] = "独立输出窗未找到（需要主号已打开标题为「%s」的独立聊天窗）" % target
-        _write_status(_public(info))
+        _write_status(_public(info), status_path)
         return info
     hwnd = found["hwnd"]
     u = _u32()
@@ -336,7 +391,7 @@ def ensure_output_window(target=TARGET, room=ROOM, recover=True, log=None):
         info["error"] = "输出窗已找到，但无法同时设置 WS_EX_NOACTIVATE|WS_EX_APPWINDOW"
     if ok and not info["error"]:
         info["ok"] = True
-    _write_status(_public(info))
+    _write_status(_public(info), status_path)
     return info
 
 

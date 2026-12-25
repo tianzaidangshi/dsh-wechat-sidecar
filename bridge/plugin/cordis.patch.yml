@@ -1,6 +1,6 @@
 # wechat-bridge bundle patch: inserts one host-only row.
 # 运行时配置全部写在这里；改完 bridge/plugin/cordis.patch.yml 后需重装/重新启用 bundle
-# （或用 plugin_manager set_plugin enabled:true 触发重载）。详见 bridge/README.md。
+# （或用 plugin_manager set_plugin enabled:true 触发重载）。详见 AI_INSTALL.md。
 - insert:
     - id: wechat-bridge
       name: wechat-bridge
@@ -25,3 +25,9 @@
         fileSendTimeoutMs: 360000
         toolTimeoutMs: 900000
         enableTurnMirror: true
+        # 可选（下面是默认值）：
+        # outputGroupName: {{INBOUND_GROUP_NAME}}  # 不写时默认 = groupName
+        # outputRoomId: {{INBOUND_ROOM_ID}}        # 不写时默认 = roomId
+        # approvalEnabled: true
+        # approvalDesktopMirrorDelayMs: 3600000   # B/桌面原生待批多久后镜像微信
+        # approvalNoticeFailoverMs: 30000         # 微信通知未确认发出时回退桌面，不是用户回复超时

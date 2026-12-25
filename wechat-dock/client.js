@@ -20,6 +20,110 @@ window.__ModuleLoader__.load({
     const SEEN_KEY = "dsh.wechatDock.seenSeq.v1";
     const API = "/wechat-dock";
 
+    // 已落盘的附件在该页面内按「消息 + 原件路径」缓存 Blob，重复点击不必重新走 HTTP 和大图解密。
+    // 小图可长期留缓存；大图/视频也允许，但总占用有上限，超限先淘汰最久未用的那份，绝不改原件。
+    const ATT_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+    const ATT_CACHE_MAX_ENTRY = 32 * 1024 * 1024;
+    const attBlobCache = new Map();
+    let attBlobCacheBytes = 0;
+    function dropCachedAttachment(key) {
+      const hit = attBlobCache.get(key);
+      if (!hit) return;
+      attBlobCache.delete(key);
+      attBlobCacheBytes = Math.max(0, attBlobCacheBytes - hit.size);
+    }
+    async function attachmentBlobFor(m, src) {
+      const key = String(m.id) + "|" + String(src.filePath || "");
+      const hit = attBlobCache.get(key);
+      if (hit) { attBlobCache.delete(key); attBlobCache.set(key, hit); return { blob: hit.blob, cached: true, size: hit.size }; }
+      const res = await fetch(API + '/attachment?mid=' + encodeURIComponent(m.id), { cache: 'no-store', credentials: 'same-origin' });
+      if (!res.ok) {
+        let detail = '';
+        try { const j = await res.json(); detail = j && j.error ? '：' + j.error : ''; } catch { /* ignore */ }
+        throw new Error('读取本地文件接口 ' + res.status + detail);
+      }
+      const buffer = await res.arrayBuffer();
+      const declared = Number(res.headers.get('content-length') || 0);
+      if (buffer.byteLength === 0) throw new Error('本地附件为空，未放进输入框');
+      if (declared > 0 && buffer.byteLength !== declared) throw new Error('附件读取不完整（' + buffer.byteLength + '/' + declared + ' 字节），请重试');
+      const declaredType = String(res.headers.get('content-type') || '').split(';')[0].trim();
+      const blob = new Blob([buffer], { type: declaredType && declaredType !== 'application/octet-stream' ? declaredType : 'application/octet-stream' });
+      if (blob.size <= ATT_CACHE_MAX_ENTRY) {
+        for (const oldKey of attBlobCache.keys()) {
+          if (attBlobCacheBytes + blob.size <= ATT_CACHE_MAX_BYTES) break;
+          dropCachedAttachment(oldKey);
+        }
+        if (attBlobCacheBytes + blob.size <= ATT_CACHE_MAX_BYTES) {
+          attBlobCache.set(key, { blob, size: blob.size });
+          attBlobCacheBytes += blob.size;
+        }
+      }
+      return { blob, cached: false, size: blob.size };
+    }
+
+    // DSH 的 fileIntake 在后台丢弃附件时不会向合成 ClipboardEvent 返回错误；必须核对输入框里真的多了一张附件卡。
+    function attachmentNodesFor(name) {
+      const out = [];
+      for (const el of document.querySelectorAll('[data-composer-card] [title], [data-composer-card] img[alt]')) {
+        if (el.tagName === 'IMG' ? el.getAttribute('alt') === name : el.getAttribute('title') === name) out.push(el);
+      }
+      return out;
+    }
+    function attachmentReceipt(name, baseline) {
+      const nodes = attachmentNodesFor(name);
+      if (nodes.length <= baseline) return { found: false, status: 'absent' };
+      for (const el of nodes.slice(baseline)) {
+        if (el.tagName === 'IMG') {
+          const button = el.closest('button');
+          if (!button) return { found: true, status: 'ready' };
+          if (button.getAttribute('aria-busy') === 'true') return { found: true, status: 'uploading' };
+          if (/fail|error/i.test(String(button.className || '')) || button.querySelector('[class*="failure"],[class*="Failed"]')) return { found: true, status: 'error' };
+          return { found: true, status: 'ready' };
+        }
+        if (el.tagName !== 'IMG') {
+          if (el.querySelector('[class*="spinner"],[class*="progressBar"],[class*="progressTrack"]')) return { found: true, status: 'uploading' };
+          // 普通文件失败卡有「重试」和「移除」两个按钮；就绪时只有移除。
+          if (el.querySelectorAll('button').length >= 2) return { found: true, status: 'error' };
+          return { found: true, status: 'ready' };
+        }
+      }
+      return { found: true, status: 'unknown' };
+    }
+    async function putAttachmentInDshComposer(file, name, progress) {
+      const deadline = Date.now() + 15000;
+      let attempts = 0;
+      while (Date.now() < deadline) {
+        const comp = document.querySelector('[data-composer-input]');
+        if (!comp) throw new Error('找不到 DSH 主输入框');
+        const baseline = attachmentNodesFor(name).length;
+        comp.focus();
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        let notCancelled = false;
+        try {
+          const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+          // preventDefault 表示 DSH 的粘贴监听已接手；返回 true 表示它没接手，需要等输入区恢复后再投。
+          notCancelled = document.body.dispatchEvent(ev);
+        } catch (err) {
+          throw new Error('浏览器拒绝构造附件粘贴：' + (err && err.message ? err.message : String(err)));
+        }
+        attempts += 1;
+        const probeUntil = Math.min(deadline, Date.now() + (notCancelled ? 650 : 2200));
+        while (Date.now() < probeUntil) {
+          const rec = attachmentReceipt(name, baseline);
+          if (rec.found) {
+            if (rec.status === 'error') throw new Error('DSH 已显示该附件上传失败，请查看输入框里的重试按钮');
+            if (progress) progress(rec.status);
+            return { status: rec.status, attempts };
+          }
+          await new Promise((resolve) => setTimeout(resolve, 90));
+        }
+        // 只有完全没出现新附件卡才重投。已经出现（哪怕仍在上传）绝不重投，避免同一文件入框两次。
+        await new Promise((resolve) => setTimeout(resolve, notCancelled ? 180 : 450));
+      }
+      throw new Error('DSH 输入框正忙或未接受该附件（已尝试 ' + attempts + ' 次）；没有把它冒充成已放进输入框，请等上一条发送结束再点复制');
+    }
+
     const CSS = `
       .wxdock-layer {
         position: fixed; right: 18px; bottom: 18px; z-index: 2147483647;
@@ -29,7 +133,7 @@ window.__ModuleLoader__.load({
       .wxdock-layer *, .wxdock-layer *::before, .wxdock-layer *::after { box-sizing: border-box; }
       .wxdock-panel {
         width: min(356px, calc(100vw - 24px)); height: min(548px, calc(100vh - 30px));
-        display: flex; flex-direction: column; overflow: hidden; pointer-events: auto;
+        position: relative; display: flex; flex-direction: column; overflow: hidden; pointer-events: auto;
         border-radius: 22px; border: 1px solid rgba(255,255,255,.17);
         background: linear-gradient(155deg, rgba(22,35,30,.94) 0%, rgba(12,21,18,.93) 55%, rgba(10,18,16,.95) 100%);
         box-shadow: 0 26px 70px rgba(0,0,0,.48), 0 1px 0 rgba(255,255,255,.13) inset, 0 0 0 1px rgba(0,0,0,.2);
@@ -46,6 +150,56 @@ window.__ModuleLoader__.load({
         box-shadow: 0 4px 14px rgba(6,190,95,.28), 0 1px 0 rgba(255,255,255,.3) inset;
       }
       .wxdock-title { font-size: 13px; font-weight: 660; letter-spacing: .02em; white-space: nowrap; }
+      .wxdock-accountwrap { position: relative; flex: 0 0 auto; display: flex; }
+      .wxdock-account {
+        display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 25px;
+        min-width: 60px; max-width: 98px; padding: 0 8px 0 10px; font: inherit; font-size: 12.5px; font-weight: 660;
+        color: #eff8f2; border-radius: 12px; cursor: pointer; outline: none;
+        border: 1px solid rgba(255,255,255,.2);
+        background-color: rgba(20,42,33,.52);
+        background-image: linear-gradient(145deg, rgba(255,255,255,.17), rgba(255,255,255,.045) 56%, rgba(255,255,255,.02));
+        box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 4px 12px rgba(0,0,0,.18);
+        -webkit-backdrop-filter: blur(16px) saturate(1.5); backdrop-filter: blur(16px) saturate(1.5);
+        transition: border-color .15s, background-color .15s, box-shadow .15s;
+      }
+      .wxdock-account:hover:not(:disabled), .wxdock-account:focus-visible, .wxdock-account.open {
+        border-color: rgba(105,235,170,.55); background-color: rgba(22,99,66,.38);
+        box-shadow: inset 0 1px 0 rgba(255,255,255,.26), 0 0 0 2px rgba(64,221,140,.1), 0 5px 14px rgba(0,0,0,.22);
+      }
+      .wxdock-account:disabled { opacity: .58; cursor: default; }
+      .wxdock-accounttext { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      .wxdock-accountcaret { flex: 0 0 auto; width: 10px; height: 10px; display: block; opacity: .8; transition: transform .16s ease; }
+      .wxdock-account.open .wxdock-accountcaret { transform: rotate(180deg); }
+      .wxdock-accountmenu {
+        position: absolute; top: calc(100% + 9px); left: -1px; z-index: 40; width: 194px; padding: 6px;
+        border-radius: 18px; border: 1px solid rgba(255,255,255,.24); overflow: hidden;
+        background-color: rgba(13,29,23,.83);
+        background-image: linear-gradient(150deg, rgba(255,255,255,.16), rgba(255,255,255,.055) 46%, rgba(255,255,255,.025));
+        -webkit-backdrop-filter: blur(28px) saturate(1.7) brightness(1.03); backdrop-filter: blur(28px) saturate(1.7) brightness(1.03);
+        box-shadow: 0 18px 42px rgba(0,0,0,.5), 0 5px 14px rgba(0,0,0,.24), inset 0 1px 0 rgba(255,255,255,.23), inset 0 -1px 0 rgba(0,0,0,.15);
+        transform-origin: top left; animation: wxdockAccountIn .16s ease-out;
+      }
+      @keyframes wxdockAccountIn { from { opacity: 0; transform: translateY(-4px) scale(.975); } to { opacity: 1; transform: translateY(0) scale(1); } }
+      .wxdock-accountcap { padding: 5px 9px 5px; font-size: 9px; font-weight: 600; letter-spacing: .12em; color: rgba(213,237,223,.48); }
+      .wxdock-accountitem {
+        display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 8px; margin: 1px 0; border: 1px solid transparent;
+        border-radius: 12px; outline: none; font: inherit; color: #eaf5ef; text-align: left; cursor: pointer;
+        background: transparent; transition: background .14s, border-color .14s, color .14s;
+      }
+      .wxdock-accountitem:hover:not(:disabled), .wxdock-accountitem:focus-visible { background: rgba(255,255,255,.1); border-color: rgba(255,255,255,.12); }
+      .wxdock-accountitem.current {
+        color: #ddffec; border-color: rgba(92,228,160,.28);
+        background: linear-gradient(135deg, rgba(36,194,116,.28), rgba(13,107,68,.17));
+        box-shadow: inset 0 1px 0 rgba(255,255,255,.1);
+      }
+      .wxdock-accountitem:disabled { opacity: .66; cursor: not-allowed; }
+      .wxdock-accountdot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: #40dc90; box-shadow: 0 0 9px rgba(54,222,143,.55); }
+      .wxdock-accountitem:disabled .wxdock-accountdot { background: #d7a15c; box-shadow: none; opacity: .85; }
+      .wxdock-accountmain { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+      .wxdock-accountname { font-size: 12px; font-weight: 620; line-height: 1.3; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      .wxdock-accountstate { font-size: 9.5px; line-height: 1.35; color: rgba(222,242,230,.64); }
+      .wxdock-accountitem.current .wxdock-accountstate { color: rgba(186,247,214,.72); }
+      .wxdock-accountcheck { flex: 0 0 auto; width: 14px; text-align: center; font-size: 12px; font-weight: 700; color: #8af0ba; }
       .wxdock-pill {
         font-size: 10px; line-height: 1; padding: 4px 7px; border-radius: 99px; color: #c8f7da;
         background: rgba(20,185,97,.18); border: 1px solid rgba(58,220,133,.28); white-space: nowrap;
@@ -148,7 +302,7 @@ window.__ModuleLoader__.load({
         border-color: var(--dsw-alias-border-l2, rgba(255,255,255,.22));
         box-shadow: 0 18px 48px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,var(--we-glass-highlight,.18));
       }
-      .wxdock-head { padding: 10px 10px 7px 12px; gap: 7px; }
+      .wxdock-head { padding: 10px 8px 7px 10px; gap: 5px; }
       .wxdock-logo { width: 24px; height: 24px; border-radius: 8px; }
       .wxdock-title { font-size: 12.5px; }
       .wxdock-pill { font-size: 9.5px; padding: 3px 6px; }
@@ -220,6 +374,14 @@ window.__ModuleLoader__.load({
         font-size: 10px; color: rgba(226,243,233,.48); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
       }
       .wxdock-conv.active .wxdock-convname { color: #b8f6d3; }
+      .wxdock-listpane { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+      .wxdock-search {
+        flex: 0 0 auto; margin: 7px 9px 3px; padding: 6px 9px; border-radius: 9px; outline: none;
+        border: 1px solid rgba(255,255,255,.13); background: rgba(255,255,255,.075); color: #eef5f0;
+        font: inherit; font-size: 11px; line-height: 1.4;
+      }
+      .wxdock-search::placeholder { color: rgba(227,243,234,.38); }
+      .wxdock-search:focus { border-color: rgba(51,218,130,.55); background: rgba(255,255,255,.1); }
     `;
 
     function readLocal(key, fallback) {
@@ -371,25 +533,45 @@ window.__ModuleLoader__.load({
     function WeChatDock() {
       const [open, setOpen] = useState(initialOpen);
       const [snap, setSnap] = useState({
-        ok: false, status: "loading", group: "{{SAMPLE_GROUP_A_NAME}}", activeId: "sample-group-a",
-        conversations: [], messages: [], error: null, sendMode: "mirror",
+        ok: false, status: "loading", accountId: null, accountLabel: "", accounts: [], group: "", activeId: null,
+        conversations: [], messages: [], error: null, sendMode: "mirror", canSend: false,
       });
       const [text, setText] = useState("");
       const [sending, setSending] = useState(false);
       const [notice, setNotice] = useState("");
       const [fetchErr, setFetchErr] = useState("");
       const [sendErr, setSendErr] = useState("");
-      const [seenSeq, setSeenSeq] = useState(initialSeen);
+      const [seenMap, setSeenMap] = useState({});
       const [dockLayout, setDockLayout] = useState(measureDockLayout);
       const [showConvList, setShowConvList] = useState(false);
       const [switchingMode, setSwitchingMode] = useState(false);
+      const [switchingAccount, setSwitchingAccount] = useState(false);
+      const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+      const [convQuery, setConvQuery] = useState("");
       const scrollRef = useRef(null);
+      const accountMenuRef = useRef(null);
       const sendingRef = useRef(false);
       const textRef = useRef("");
-      const activeIdRef = useRef("sample-group-a");
+      const activeIdRef = useRef(null);
+      const accountIdRef = useRef(null);
       textRef.current = text;
       sendingRef.current = sending;
-      activeIdRef.current = snap.activeId || "sample-group-a";
+      activeIdRef.current = snap.activeId || null;
+      accountIdRef.current = snap.accountId || null;
+
+      useEffect(() => {
+        if (!accountMenuOpen) return undefined;
+        const onPointerDown = (e) => {
+          if (accountMenuRef.current && !accountMenuRef.current.contains(e.target)) setAccountMenuOpen(false);
+        };
+        const onKey = (e) => { if (e.key === "Escape") setAccountMenuOpen(false); };
+        document.addEventListener("pointerdown", onPointerDown, true);
+        document.addEventListener("keydown", onKey, true);
+        return () => {
+          document.removeEventListener("pointerdown", onPointerDown, true);
+          document.removeEventListener("keydown", onKey, true);
+        };
+      }, [accountMenuOpen]);
 
       const refresh = useCallback(async () => {
         try {
@@ -430,16 +612,25 @@ window.__ModuleLoader__.load({
 
       const messages = Array.isArray(snap.messages) ? snap.messages : [];
       const conversations = Array.isArray(snap.conversations) ? snap.conversations : [];
-      const activeId = snap.activeId || "sample-group-a";
-      const activeName = snap.group || "{{SAMPLE_GROUP_A_NAME}}";
-      const activeCode = (conversations.find((c) => c.id === activeId) || {}).code || "";
+      const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
+      const activeId = snap.activeId || "";
+      const activeAccountId = snap.accountId || "";
+      const activeAccount = accounts.find((a) => a.id === activeAccountId);
+      const accountLabel = snap.accountLabel || (activeAccount && activeAccount.label) || "微信";
+      const activeName = snap.group || "";
+      const seenSeq = Number((activeAccountId && seenMap[activeAccountId]) || 0);
       const maxSeq = messages.length ? Number(messages[messages.length - 1].seq || 0) : 0;
       useEffect(() => {
-        if (open && maxSeq > seenSeq) {
-          setSeenSeq(maxSeq);
-          writeLocal(SEEN_KEY, maxSeq);
+        if (!activeAccountId || Object.prototype.hasOwnProperty.call(seenMap, activeAccountId)) return;
+        const n = Number(readLocal(SEEN_KEY + "." + activeAccountId, "0"));
+        setSeenMap((prev) => ({ ...prev, [activeAccountId]: Number.isFinite(n) && n > 0 ? n : 0 }));
+      }, [activeAccountId, seenMap]);
+      useEffect(() => {
+        if (open && activeAccountId && maxSeq > seenSeq) {
+          setSeenMap((prev) => ({ ...prev, [activeAccountId]: maxSeq }));
+          writeLocal(SEEN_KEY + "." + activeAccountId, maxSeq);
         }
-      }, [open, maxSeq, seenSeq]);
+      }, [open, maxSeq, seenSeq, activeAccountId]);
 
       useEffect(() => {
         if (!open || showConvList) return;
@@ -474,7 +665,7 @@ window.__ModuleLoader__.load({
             method: "POST",
             credentials: "same-origin",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ text: value, convId: activeIdRef.current }),
+            body: JSON.stringify({ text: value, convId: activeIdRef.current, accountId: accountIdRef.current }),
           });
           const json = await res.json().catch(() => null);
           if (res.ok && json && json.ok) {
@@ -501,6 +692,7 @@ window.__ModuleLoader__.load({
       }
 
       function closeDock() {
+        setAccountMenuOpen(false);
         setOpen(false);
         writeLocal(OPEN_KEY, "0");
       }
@@ -518,11 +710,25 @@ window.__ModuleLoader__.load({
         } catch (err) { setNotice(""); setSendErr("模式切换失败：" + (err && err.message ? err.message : String(err))); }
         finally { setSwitchingMode(false); }
       }
+      async function chooseAccount(nextId) {
+        setAccountMenuOpen(false);
+        if (switchingAccount || sending || !nextId || nextId === activeAccountId) return;
+        setSwitchingAccount(true); setSendErr(""); setNotice("正在切换账号…");
+        try {
+          const r = await fetch(API + "/account", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ accountId: nextId }) });
+          const j = await r.json().catch(() => null);
+          if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || ("接口 " + r.status));
+          if (j.state) setSnap(j.state);
+          setText(""); setShowConvList(false); setConvQuery(""); setNotice("已切换账号"); window.setTimeout(refresh, 300);
+        } catch (err) { setNotice(""); setSendErr("账号切换失败：" + (err && err.message ? err.message : String(err))); }
+        finally { setSwitchingAccount(false); }
+      }
       function openDock() { setOpen(true); }
       async function copyMessageToComposer(e, m) {
         e.preventDefault();
         e.stopPropagation();
         let src = m;
+        let compressedOnly = m.kind === 'image' && ['full', 'mid', 'mid-preview'].includes(String(m.cacheTier || ''));
         if (m.needsMaterialize) {
           try {
             setNotice(m.kind === 'voice' ? '正在把语音落盘并转写…' : '正在把原件下载到微信小窗 inbox…');
@@ -537,6 +743,7 @@ window.__ModuleLoader__.load({
               return;
             }
             src = { ...m, filePath: j.filePath, fileName: j.name || String(j.filePath || '').split(/[\\/]/).pop() };
+            compressedOnly = j.kind === 'image' && ['full', 'mid', 'mid-preview'].includes(String(j.tier || ''));
             await refresh();
           } catch (err) {
             setNotice(''); setSendErr('附件下载失败：' + (err && err.message ? err.message : String(err)));
@@ -545,21 +752,19 @@ window.__ModuleLoader__.load({
         }
         if (src.filePath) {
           try {
-            setNotice('正在把文件放进 DSH 输入框…');
-            const res = await fetch(API + '/attachment?mid=' + encodeURIComponent(m.id), { cache: 'no-store' });
-            if (!res.ok) throw new Error('读取本地文件接口 ' + res.status);
-            const blob = await res.blob();
+            setNotice('正在读取本地完整缓存…');
+            const got = await attachmentBlobFor(m, src);
+            const blob = got.blob;
             const fname = src.fileName || String(src.filePath).split(/[\\/]/).pop() || '微信文件';
-            const file = new File([blob], fname, { type: blob.type && blob.type !== 'application/octet-stream' ? blob.type : 'application/octet-stream' });
-            const dt = new DataTransfer();
-            dt.items.add(file);
-            const comp = document.querySelector('[data-composer-input]');
-            if (!comp) throw new Error('找不到 DSH 主输入框');
-            comp.focus();
-            // DSH 的 file-intake 监听 document 级 paste 的文件项；这样是真正的本地 File，不是文件名文本。
-            const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
-            document.body.dispatchEvent(ev);
-            setNotice('已把文件放进 DSH 输入框'); setSendErr('');
+            const file = new File([blob], fname, { type: blob.type || 'application/octet-stream' });
+            setNotice(got.cached ? '已从本地缓存取到原件，正在放进输入框…' : '已取到原件，正在放进输入框…');
+            // DSH 监听 document 级 paste；dispatchEvent 后还要看输入框是否真的出现新附件卡，不能只凭“已触发”报成功。
+            const receipt = await putAttachmentInDshComposer(file, fname, (status) => {
+              if (status === 'uploading') setNotice('附件已进入 DSH 输入框，正在上传，完成后再发送…');
+            });
+            const qualityNote = compressedOnly ? '；注意本机只有压缩预览，完整原件尚未下载' : '';
+            setNotice((receipt.status === 'uploading' ? '已把文件放进 DSH 输入框（仍在上传，等进度结束后再发送）' : '已把文件放进 DSH 输入框') + qualityNote);
+            setSendErr('');
           } catch (err) {
             setNotice('');
             setSendErr('文件复制失败：' + (err && err.message ? err.message : String(err)));
@@ -575,11 +780,12 @@ window.__ModuleLoader__.load({
         setSendErr("");
         setNotice("");
         setShowConvList(false);
+        setConvQuery("");
         try {
           const res = await fetch(API + "/select", {
             method: "POST", credentials: "same-origin",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ convId: conv.id }),
+            body: JSON.stringify({ convId: conv.id, accountId: accountIdRef.current }),
           });
           const json = await res.json().catch(() => null);
           if (!res.ok || !json || !json.ok) {
@@ -607,7 +813,7 @@ window.__ModuleLoader__.load({
           style,
           h("button", {
             className: "wxdock-launcher", type: "button", onClick: openDock,
-            title: "打开微信小窗 · {{SAMPLE_GROUP_A_NAME}}", "aria-label": "打开微信小窗，{{SAMPLE_GROUP_A_NAME}}",
+            title: "打开微信小窗 · " + accountLabel, "aria-label": "打开微信小窗，" + accountLabel,
           },
           h(ChatGlyph, { size: 25 }),
           unread > 0 ? h("span", { className: "wxdock-badge" }, unread > 99 ? "99+" : String(unread)) : null));
@@ -624,16 +830,24 @@ window.__ModuleLoader__.load({
             h("span", { className: "wxdock-time" }, fmtTime(m.time)),
             h("button", {
               className: "wxdock-copy" + (m.downloadable ? " with-label" : ""), type: "button",
-              title: m.needsMaterialize ? "先下载原件到微信小窗 inbox，再复制到 DSH 输入框（不发送）" : "把这条消息追加到 DSH 输入框（不发送）",
-              "aria-label": m.needsMaterialize ? "下载原件并复制到 DSH 输入框" : "把这条消息追加到 DSH 输入框",
+              title: m.needsMaterialize ? "先取本机已有完整缓存（没有缩略图冒充）；再复制到 DSH 输入框（不发送）"
+                : (m.kind === "image" && ["full", "mid", "mid-preview"].includes(String(m.cacheTier || "")))
+                  ? "当前缓存是压缩预览，不是完整原件；点击复制这份预览到 DSH 输入框（不发送）"
+                  : "把这条消息追加到 DSH 输入框（不发送）",
+              "aria-label": m.needsMaterialize ? "读取附件并复制到 DSH 输入框"
+                : (m.kind === "image" && ["full", "mid", "mid-preview"].includes(String(m.cacheTier || "")))
+                  ? "复制缓存中的压缩图到 DSH 输入框" : "把这条消息追加到 DSH 输入框",
               onClick: (e) => copyMessageToComposer(e, m),
             }, h("svg", { width: 10, height: 10, viewBox: "0 0 12 12", fill: "none", "aria-hidden": "true" },
               h("rect", { x: 4, y: 4, width: 6.4, height: 6.4, rx: 1.1, stroke: "currentColor", strokeWidth: 1.1 }),
               h("path", { d: "M3 7.6H2.2A1.2 1.2 0 0 1 1 6.4V2.2A1.2 1.2 0 0 1 2.2 1h4.2a1.2 1.2 0 0 1 1.2 1.2V3", stroke: "currentColor", strokeWidth: 1.1, strokeLinecap: "round" })),
-              m.downloadable ? h("span", null, m.needsMaterialize ? "下载并输入" : "复制输入") : null)));
+              m.downloadable ? h("span", null, m.needsMaterialize ? "读取并输入"
+                : (m.kind === "image" && ["full", "mid", "mid-preview"].includes(String(m.cacheTier || ""))) ? "复制压缩图" : "复制输入") : null)));
       });
 
-      const convNodes = conversations.map((c) =>
+      const query = convQuery.trim().toLowerCase();
+      const shownConversations = query ? conversations.filter((c) => String(c.name || "").toLowerCase().includes(query)) : conversations;
+      const convNodes = shownConversations.map((c) =>
         h("button", {
           key: c.id, type: "button", "aria-current": c.id === activeId ? "true" : undefined,
           className: "wxdock-conv" + (c.id === activeId ? " active" : ""),
@@ -643,15 +857,21 @@ window.__ModuleLoader__.load({
             (String(c.name || "?").trim().slice(0, 1) || "·")),
           h("span", { className: "wxdock-convmain" },
             h("span", { className: "wxdock-convtop" },
-              h("span", { className: "wxdock-convname" }, c.code ? (c.code + " · " + c.name) : c.name),
+              h("span", { className: "wxdock-convname" }, c.name),
               h("span", { className: "wxdock-convtime" }, fmtTime(c.last_time))),
             h("span", { className: "wxdock-convprev" }, c.last_text || (c.last_time ? "暂无文字预览" : "还没有消息"))
           )
         )
       );
-      const listBody = h("div", { className: "wxdock-convs" },
-        conversations.length > 0 ? convNodes
-          : h("div", { className: "wxdock-empty" }, "正在读取接入名单…"));
+      const listBody = h("div", { className: "wxdock-listpane" },
+        h("input", {
+          className: "wxdock-search", type: "search", value: convQuery, onChange: (e) => setConvQuery(e.target.value),
+          placeholder: "搜索当前账号的群聊或好友", "aria-label": "搜索当前账号的会话", spellCheck: false,
+        }),
+        h("div", { className: "wxdock-convs" },
+          conversations.length === 0
+            ? h("div", { className: "wxdock-empty" }, snap.status === "error" ? "当前账号的会话暂时读不到。" : "正在读取当前账号的会话…")
+            : (shownConversations.length > 0 ? convNodes : h("div", { className: "wxdock-empty" }, "没有匹配的会话"))));
       const bodyNode = h("div", { className: "wxdock-msgs", ref: scrollRef, "aria-live": "polite" },
         messageNodes.length > 0
           ? messageNodes
@@ -660,8 +880,10 @@ window.__ModuleLoader__.load({
               snap.status === "ready" ? "这个会话还没有消息。\n在下面输入第一句吧。" : "微信小窗还没连上。"));
 
       const sendMode = snap.sendMode === "dedicated" ? "dedicated" : "mirror";
-      const composeNode = showConvList ? null : sendMode === "dedicated"
-        ? h("div", { className: "wxdock-compose wxdock-readonly" }, "独立模式 · 小窗只读：点消息下方按钮复制到 DSH；发送请直接到微信端。")
+      const composeNode = showConvList ? null : (sendMode === "dedicated" || !snap.canSend)
+        ? h("div", { className: "wxdock-compose wxdock-readonly" },
+            sendMode === "dedicated" ? "独立模式 · 小窗只读：点消息下方按钮复制到 DSH；发送请直接到微信端。"
+              : ("「" + accountLabel + "」暂未开放小窗发送：可读取与复制；发送请直接到微信端。"))
         : h("div", { className: "wxdock-compose" },
         h("textarea", {
           className: "wxdock-textarea", value: text, onChange: (e) => { setText(e.target.value); setNotice(""); setSendErr(""); },
@@ -682,11 +904,35 @@ window.__ModuleLoader__.load({
         h("section", { className: "wxdock-panel", "aria-label": "微信小窗 · " + activeName },
           h("header", { className: "wxdock-head" },
             h("div", { className: "wxdock-logo" }, h(ChatGlyph, { size: 19 })),
-            h("div", { className: "wxdock-title" }, "微信小窗"),
+            h("div", { className: "wxdock-accountwrap", ref: accountMenuRef },
+              h("button", {
+                className: "wxdock-account" + (accountMenuOpen ? " open" : ""), type: "button",
+                onClick: () => setAccountMenuOpen((v) => !v), disabled: switchingAccount || accounts.length === 0,
+                title: "切换微信账号（仅已授权且已登录可用）", "aria-label": "当前微信账号：" + accountLabel + "，点击切换",
+                "aria-haspopup": "listbox", "aria-expanded": accountMenuOpen,
+              }, h("span", { className: "wxdock-accounttext" }, switchingAccount ? "切换中…" : accountLabel),
+                h("svg", { className: "wxdock-accountcaret", width: 10, height: 10, viewBox: "0 0 12 12", fill: "none", "aria-hidden": "true" },
+                  h("path", { d: "M2.5 4.3L6 7.8l3.5-3.5", stroke: "currentColor", strokeWidth: 1.55, strokeLinecap: "round", strokeLinejoin: "round" }))),
+              accountMenuOpen ? h("div", { className: "wxdock-accountmenu", role: "listbox", "aria-label": "选择微信账号" },
+                h("div", { className: "wxdock-accountcap" }, "微信账号"),
+                accounts.map((a) => {
+                  const current = a.id === activeAccountId;
+                  return h("button", {
+                    key: a.id, type: "button", role: "option", "aria-selected": current,
+                    className: "wxdock-accountitem" + (current ? " current" : ""),
+                    onClick: () => chooseAccount(a.id), disabled: switchingAccount || !a.available,
+                    title: a.available ? ("切换到 " + a.label) : (a.label + "：" + a.status),
+                  },
+                    h("span", { className: "wxdock-accountdot", "aria-hidden": "true" }),
+                    h("span", { className: "wxdock-accountmain" },
+                      h("span", { className: "wxdock-accountname" }, a.label),
+                      h("span", { className: "wxdock-accountstate" }, a.available ? (current ? "当前账号 · 已授权" : "已授权 · 可切换") : (a.status || "当前不可用"))),
+                    h("span", { className: "wxdock-accountcheck", "aria-hidden": "true" }, current ? "✓" : ""));
+                })) : null),
             h("button", {
               className: "wxdock-modebtn " + sendMode, type: "button", onClick: switchMode, disabled: switchingMode,
               title: sendMode === "mirror" ? "当前：镜像模式（允许自动切群，可能抬主窗）。点击切到独立输出窗模式" : "当前：独立输出窗模式（小窗只读）。点击切回镜像自动切群模式",
-            }, switchingMode ? "切换中…" : (sendMode === "mirror" ? "模式：镜像" : "模式：独立")),
+            }, switchingMode ? "切换中…" : (sendMode === "mirror" ? "镜像" : "独立")),
             h("button", {
               className: "wxdock-pill wxdock-pillbtn", type: "button",
               onClick: () => setShowConvList((v) => !v),
@@ -694,7 +940,7 @@ window.__ModuleLoader__.load({
               "aria-expanded": showConvList, "aria-label": "会话列表",
             },
               h("span", { className: "wxdock-pilltext" },
-                showConvList ? ("会话列表 · " + conversations.length) : (activeName + (activeCode ? " · " + activeCode : ""))),
+                showConvList ? ("会话列表 · " + conversations.length) : (activeName || accountLabel)),
               h("span", { className: "wxdock-caret" }, showConvList ? "▴" : "▾")),
             h("span", { className: "wxdock-grow" }),
             h("button", {

@@ -1,7 +1,7 @@
 {
   "name": "dsh-wechat-dock",
   "version": "0.1.0",
-  "description": "DSH 右下角微信小窗：只读同步「{{SAMPLE_GROUP_A_NAME}}」群，文字消息经微信窗口发送，适配 wallpaper-engine 浮层。",
+  "description": "DSH 右侧微信小窗：多账号只读会话目录、消息复制、显式附件缓存/复制与手动文字发送；可选适配 wallpaper-engine 玻璃样式。",
   "type": "module",
   "main": "index.js",
   "icon": "./icon.png",

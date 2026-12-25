@@ -1,0 +1,10 @@
+# 运行时状态、日志、附件与真实配置——绝不要提交
+state/
+content/
+bridge/state/
+bridge/logs/
+*.log
+*.pyc
+__pycache__/
+.pytest_cache/
+runtime/

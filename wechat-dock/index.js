@@ -9,7 +9,7 @@
  * 旧的 bridge/worker（{{INBOUND_GROUP_NAME}}自动回信）完全不动；这里只接「{{SAMPLE_GROUP_A_NAME}}」。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -23,6 +23,21 @@ const PYTHON = '{{PYTHON_EXE}}';
 const WORKER = path.join(HERE, 'dock_worker.py');
 const PREFIX = '/wechat-dock';
 const SEND_TIMEOUT_MS = 300_000;
+
+// 附件流式读取：按真实类型交给 DSH，避免大图被当成 octet-stream 普通文件或整份读入宿主内存。
+const ATTACHMENT_MIME = {
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.silk': 'application/octet-stream',
+  '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.zip': 'application/zip',
+};
+function attachmentMime(filePath) {
+  return ATTACHMENT_MIME[path.extname(String(filePath || '')).toLowerCase()] || 'application/octet-stream';
+}
 
 export const name = 'wechat-dock';
 export const inject = ['webServer'];
@@ -93,26 +108,35 @@ export function apply(ctx) {
   let state = {
     ok: false,
     status: 'starting',
-    group: '{{SAMPLE_GROUP_A_NAME}}',
-    room: '{{SAMPLE_GROUP_A_ROOM}}',
+    accountId: null,
+    accountLabel: '',
+    accounts: [],
+    group: '',
+    room: '',
+    activeId: null,
     messages: [],
+    conversations: [],
     error: null,
     updated_at: null,
   };
   const pending = new Map();
   const pendingAtt = new Map();
+  const pendingAccount = new Map();
 
   function readSendMode() {
     try { const j = JSON.parse(readFileSync(path.join(RUNTIME, 'send-mode.json'), 'utf8')); return j.mode === 'dedicated' ? 'dedicated' : 'mirror'; } catch { return 'mirror'; }
   }
 
   function snapshot() {
+    const mode = readSendMode();
+    const activeAccount = (Array.isArray(state.accounts) ? state.accounts : []).find((a) => a && a.id === state.accountId);
     return {
       ...state,
       backend_pid: child?.pid ?? null,
       server_time: Date.now(),
       last_receive_at: lastReceiveAt || null,
-      sendMode: readSendMode(),
+      sendMode: mode,
+      canSend: mode !== 'dedicated' && !!(activeAccount && activeAccount.canSend),
     };
   }
 
@@ -149,6 +173,11 @@ export function apply(ctx) {
     if (msg?.type === 'attachment_result') {
       const p = pendingAtt.get(String(msg.id || ''));
       if (p) { clearTimeout(p.timer); pendingAtt.delete(String(msg.id || '')); p.resolve(msg); }
+      return;
+    }
+    if (msg?.type === 'account_result') {
+      const p = pendingAccount.get(String(msg.id || ''));
+      if (p) { clearTimeout(p.timer); pendingAccount.delete(String(msg.id || '')); p.resolve(msg); }
       return;
     }
     if (msg?.type === 'hello') {
@@ -212,13 +241,18 @@ export function apply(ctx) {
       for (const id of [...pending.keys()]) {
         resolvePending(id, { ok: false, confirmed: false, error: '微信小窗侧车已退出，请稍后重试' });
       }
+      for (const [id, p] of [...pendingAccount.entries()]) {
+        clearTimeout(p.timer); pendingAccount.delete(id);
+        p.resolve({ ok: false, error: '微信小窗侧车已退出，账号没有切换' });
+      }
       state = { ...state, ok: false, status: 'offline', error: `侧车已退出（${code ?? signal ?? '未知'}），正在重连…` };
       if (!disposed) restartTimer = setTimeout(startWorker, 3000);
     });
   }
 
-  function sendText(text, convId) {
+  function sendText(text, convId, accountId) {
     return new Promise((resolve) => {
+      if (snapshot().canSend === false) return resolve({ ok: false, error: '当前账号在独立模式下只读，或尚未开放发送' });
       if (readSendMode() === 'dedicated') return resolve({ ok: false, error: '独立模式：小窗输入已关闭，仅保留读取与复制；请到微信端发送' });
       if (sending) return resolve({ ok: false, error: '上一条消息还在发送，请稍等' });
       if (!child || !child.stdin.writable) return resolve({ ok: false, error: '微信小窗还没连上，请稍等' });
@@ -235,13 +269,28 @@ export function apply(ctx) {
       }, SEND_TIMEOUT_MS);
       pending.set(id, { resolve, timer });
       try {
-        child.stdin.write(`${JSON.stringify({ cmd: 'send_text', id, text, convId })}\n`);
+        child.stdin.write(`${JSON.stringify({ cmd: 'send_text', id, text, convId, accountId })}\n`);
       } catch (err) {
         pending.delete(id);
         clearTimeout(timer);
         sending = false;
         resolve({ ok: false, error: `无法写入侧车：${err?.message || err}` });
       }
+    });
+  }
+
+  function switchAccount(accountId) {
+    return new Promise((resolve) => {
+      if (sending) return resolve({ ok: false, error: '上一条消息还在发送，暂时不能切换账号' });
+      if (!child || !child.stdin.writable || state.status === 'offline') return resolve({ ok: false, error: '微信小窗侧车还没连上，请稍后重试' });
+      const account = (Array.isArray(state.accounts) ? state.accounts : []).find((a) => a && a.id === accountId);
+      if (!account || !account.available) return resolve({ ok: false, error: account ? `「${account.label}」${account.status}，当前不可切换` : '未知账号' });
+      if (account.id === state.accountId) return resolve({ ok: true, accountId, unchanged: true });
+      const id = randomUUID();
+      const timer = setTimeout(() => { pendingAccount.delete(id); resolve({ ok: false, error: '切换账号超时（20 秒），请重试' }); }, 20_000);
+      pendingAccount.set(id, { resolve, timer });
+      try { child.stdin.write(`${JSON.stringify({ cmd: 'select_account', id, accountId })}\n`); }
+      catch (err) { clearTimeout(timer); pendingAccount.delete(id); resolve({ ok: false, error: `无法写入侧车：${err?.message || err}` }); }
     });
   }
 
@@ -253,7 +302,7 @@ export function apply(ctx) {
       const id = randomUUID();
       const timer = setTimeout(() => { pendingAtt.delete(id); resolve({ ok: false, error: '附件下载超时（180 秒）' }); }, 180_000);
       pendingAtt.set(id, { resolve, timer });
-      try { child.stdin.write(`${JSON.stringify({ cmd: 'materialize_attachment', id, mid })}\n`); }
+      try { child.stdin.write(`${JSON.stringify({ cmd: 'materialize_attachment', id, mid, accountId: state.accountId })}\n`); }
       catch (err) { clearTimeout(timer); pendingAtt.delete(id); resolve({ ok: false, error: `无法写入侧车：${err?.message || err}` }); }
     });
   }
@@ -294,13 +343,26 @@ export function apply(ctx) {
             return;
           }
           try {
-            const data = readFileSync(m.filePath);
-            res.writeHead(200, {
-              'content-type': 'application/octet-stream',
-              'content-length': data.length,
-              'cache-control': 'no-store',
+            const st = statSync(m.filePath);
+            if (!st.isFile() || st.size <= 0) throw new Error('not a non-empty file');
+            const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+            if (String(req.headers['if-none-match'] || '') === etag) {
+              res.writeHead(304, { etag, 'cache-control': 'no-store' });
+              res.end();
+              return;
+            }
+            const stream = createReadStream(m.filePath);
+            stream.once('error', (streamErr) => {
+              logLine(`attachment stream failed: ${streamErr?.message || streamErr}`);
+              try { res.destroy(streamErr); } catch { /* ignore */ }
             });
-            res.end(data);
+            res.writeHead(200, {
+              'content-type': attachmentMime(m.filePath),
+              'content-length': st.size,
+              'cache-control': 'no-store',
+              etag,
+            });
+            stream.pipe(res);
           } catch (err) {
             logLine(`attachment read failed: ${err?.message || err}`);
             sendJson(res, 500, { ok: false, error: '读取本地文件失败' });
@@ -337,7 +399,7 @@ export function apply(ctx) {
             return;
           }
           try {
-            child.stdin.write(`${JSON.stringify({ cmd: 'select', id: randomUUID(), convId })}\n`);
+            child.stdin.write(`${JSON.stringify({ cmd: 'select', id: randomUUID(), convId, accountId: state.accountId })}\n`);
           } catch (err) {
             sendJson(res, 502, { ok: false, error: `无法写入侧车：${err?.message || err}` });
             return;
@@ -367,8 +429,17 @@ export function apply(ctx) {
             sendJson(res, 409, { ok: false, error: '会话已切换，请确认当前会话后再发送' });
             return;
           }
-          const result = await sendText(text, convId);
+          const result = await sendText(text, convId, state.accountId);
           sendJson(res, result.ok ? 200 : 502, result);
+          return;
+        }
+        if (method === 'POST' && pathname === `${PREFIX}/account`) {
+          let body;
+          try { body = await readJsonBody(req); } catch (err) { sendJson(res, 400, { ok: false, error: err?.message || '请求无效' }); return; }
+          const accountId = typeof body?.accountId === 'string' ? body.accountId : '';
+          if (!accountId) { sendJson(res, 400, { ok: false, error: '缺少账号标识' }); return; }
+          const result = await switchAccount(accountId);
+          sendJson(res, result.ok ? 200 : 409, { ...result, state: snapshot() });
           return;
         }
         sendJson(res, 404, { ok: false, error: 'not found' });
@@ -386,6 +457,10 @@ export function apply(ctx) {
       if (restartTimer) clearTimeout(restartTimer);
       for (const id of [...pending.keys()]) {
         resolvePending(id, { ok: false, confirmed: false, error: '微信小窗正在卸载' });
+      }
+      for (const [id, p] of [...pendingAccount.entries()]) {
+        clearTimeout(p.timer); pendingAccount.delete(id);
+        p.resolve({ ok: false, error: '微信小窗正在卸载，账号没有切换' });
       }
       try { offRoute?.(); } catch { /* ignore */ }
       try { child?.stdin?.write(`${JSON.stringify({ cmd: 'shutdown' })}\n`); } catch { /* ignore */ }

@@ -19,6 +19,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
 import { SourceAttributor, CHANNEL } from './source-policy.js'
+import { ApprovalInbox } from './approval-inbox.js'
 
 export const name = 'wechat-bridge'
 
@@ -26,6 +27,9 @@ const DEFAULTS = {
   sessionId: '{{LEGACY_DIALOG_SESSION_ID}}',
   groupName: '{{INBOUND_GROUP_NAME}}',
   roomId: '{{INBOUND_ROOM_ID}}',
+  // 正式回复/提示发回的群。V2.2 起默认与输入群相同，消息有来有回都在{{INBOUND_GROUP_NAME}}。
+  outputGroupName: '{{INBOUND_GROUP_NAME}}',
+  outputRoomId: '{{INBOUND_ROOM_ID}}',
   selfWxid: '{{MAIN_WXID}}',
   account: '{{MAIN_DB_ACCOUNT}}',
   pythonExe: '{{PYTHON_EXE}}',
@@ -45,6 +49,9 @@ const DEFAULTS = {
   enableTurnMirror: true,
   outputWindowCheckMs: 0, // 旧专用输出窗已停用；主微信镜像直接由 bg_output.py 使用，不再自动重开独立窗
   mainMirrorCheckMs: 60000, // 镜像自愈：先看桌面二；没有再只看一次桌面一；两边都没有视为已退出，不拉起
+  approvalEnabled: true, // 正式工具/权限审批先由宿主审批信箱直接发微信；失败/超时交还原生桌面 UI
+  approvalDesktopMirrorDelayMs: 3600000, // B/桌面原生待批超过此时长才补发微信；之后桌面与微信并行、先答为准
+  approvalNoticeFailoverMs: 30000, // 通知未确认发出时回退原生桌面的等待；不是用户回复超时
   // 对话框代号 → 该代号消息送入的 DSH 会话。新增对话框只在这里加一行；
   // 100 是原来的 10 号主对话（沿用原单会话逻辑），其余代号走 DialogRelay。
   routes: {
@@ -55,6 +62,8 @@ const DEFAULTS = {
 
 function resolveConfig(raw) {
   const c = { ...DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) }
+  if (!raw || raw.outputGroupName === undefined) c.outputGroupName = c.groupName
+  if (!raw || raw.outputRoomId === undefined) c.outputRoomId = c.roomId
   // 外部对话框登记表（可选）：缺失/损坏时回退内置默认；单条无效只跳过该条。
   try {
     const rf = path.join('{{WORKSPACE_ROOT}}', 'content', 'wechat-dock', 'dialogue-routes.json')
@@ -77,6 +86,9 @@ function resolveConfig(raw) {
     c.chunkChars = rawChunk > 0 ? Math.max(300, Math.min(4000, rawChunk)) : 0
   }
   c.maxFilesPerCall = Math.max(1, Math.min(30, Number(c.maxFilesPerCall) || DEFAULTS.maxFilesPerCall))
+  c.approvalEnabled = c.approvalEnabled !== false
+  c.approvalDesktopMirrorDelayMs = Math.max(10, Math.min(24 * 3600 * 1000, Number(c.approvalDesktopMirrorDelayMs ?? DEFAULTS.approvalDesktopMirrorDelayMs)))
+  c.approvalNoticeFailoverMs = Math.max(10, Math.min(24 * 3600 * 1000, Number(c.approvalNoticeFailoverMs ?? DEFAULTS.approvalNoticeFailoverMs)))
   c.maxFileMB = Math.max(1, Number(c.maxFileMB) || DEFAULTS.maxFileMB)
   c.sendTimeoutMs = Math.max(30000, Number(c.sendTimeoutMs) || DEFAULTS.sendTimeoutMs)
   c.fileSendTimeoutMs = Math.max(30000, Number(c.fileSendTimeoutMs) || DEFAULTS.fileSendTimeoutMs)
@@ -140,15 +152,18 @@ function chunkText(text, max) {
 
 /**
  * 微信入口接受的头：A100 / B100 + 换行 + 正文；小窗输入 D01（两位会话位号 01={{INBOUND_GROUP_NAME}}）+ 换行 + 正文。
- * A = 最终答复发回微信端的「{{REPLY_GROUP_NAME}}」群；B = 只在 DSH 回复；D = 小窗交给当前会话的用户输入，只在 DSH 回复。
+ * A = 最终答复发回绑定的微信输出群（V2.2 默认与输入同为「{{INBOUND_GROUP_NAME}}」）；B = 只在 DSH 回复；D = 小窗交给当前会话的用户输入，只在 DSH 回复。
  */
 function parseInboundCode(text, allowedCodes = ['100']) {
   const t = String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
   const nl = t.indexOf('\n')
   if (nl < 0) return null
   const header = t.slice(0, nl)
-  const m = /^([AB])(\d{3})$/.exec(header)
-  if (!m || !allowedCodes.includes(m[2])) {
+  const m = /^([AB])(\d{1,4})$/.exec(header)
+  const num = m ? parseInt(m[2], 10) : 0
+  const rawCode = num >= 1 && num <= 9999 ? String(num) : ''
+  const allowedNumeric = (allowedCodes || []).map(normalizeDialogCode).filter(Boolean)
+  if (!m || !rawCode || (allowedCodes !== null && !allowedNumeric.includes(rawCode))) {
     // 小窗特权输入：D + 两位会话位号（01 {{INBOUND_GROUP_NAME}}，08 {{MAIN_DISPLAY_NAME}} ...）。本桥绑定{{INBOUND_GROUP_NAME}}，只接受 D01。
     if (header === 'D01') {
       const dcontent = t.slice(nl + 1).trim()
@@ -157,7 +172,83 @@ function parseInboundCode(text, allowedCodes = ['100']) {
     return null
   }
   const content = t.slice(nl + 1).trim()
-  return content ? { flag: header[0], code: header.slice(1), content } : null
+  return content ? { flag: m[1], code: rawCode, content } : null
+}
+
+/** 十进制代号统一成无前导零字符串；只接受 1..9999，0/0000 保留。 */
+function normalizeDialogCode(value) {
+  const s = String(value ?? '').trim()
+  if (!/^\d{1,4}$/.test(s)) return null
+  const n = parseInt(s, 10)
+  return n >= 1 && n <= 9999 ? String(n) : null
+}
+
+/** C 后的数字按同一套归一化比较；代码只校验，不改模型写下的原文。 */
+function matchesReplyCode(text, routeCode) {
+  const code = normalizeDialogCode(routeCode)
+  if (!code) return false
+  const t = String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  const m = /^C(\d{1,4})\n/.exec(t)
+  return !!m && normalizeDialogCode(m[1]) === code
+}
+
+function dialogBaseTitle(title) {
+  const t = String(title ?? '').replace(/（\d{1,4}）\s*$/, '').trim()
+  return t || '未命名对话'
+}
+
+function displayDialogTitle(base, code) {
+  return `${dialogBaseTitle(base)}（${normalizeDialogCode(code)}）`
+}
+
+/** 估算 DSH 左侧栏 14px 标题宽度；尾插编号会被省略号吃掉时，改把编号放前面。 */
+function estimatedTitleWidth(text) {
+  let total = 0
+  for (const ch of String(text ?? '')) {
+    const cp = ch.codePointAt(0)
+    if (cp === 0xfe0e || cp === 0xfe0f || cp === 0x200d) continue
+    if (ch === ' ') total += 3.8
+    else if (cp < 128) {
+      if (/[ilI.,:;'|!]/.test(ch)) total += 3.8
+      else if (/[mwMW]/.test(ch)) total += 12.5
+      else if (/[A-Z]/.test(ch)) total += 9.2
+      else if (/[0-9]/.test(ch)) total += 8.0
+      else if (ch === '-') total += 4.8
+      else total += 7.4
+    } else if (cp >= 0x1f000) total += 15
+    else total += 14
+  }
+  return total
+}
+
+/** 只有顶层人类对话有对外号；分叉是新的顶层；子代理/侧会话永不发号。 */
+function isHumanTopLevelSession(session) {
+  const id = String(session?.id || '')
+  const h = session?.header || {}
+  if (!/^session-[A-Za-z0-9-]+$/.test(id)) return false
+  if (h.origin !== undefined && h.origin !== 'rewind') return false
+  if (h.delegationDepth !== undefined && Number(h.delegationDepth) !== 0) return false
+  return Number(h.delegationDepth ?? 0) === 0
+}
+
+function validRegistryDoc(d) {
+  if (!d || typeof d !== 'object' || d.schema !== 4 || !Number.isInteger(d.revision) || d.revision < 0) return false
+  if (!d.dialogs || typeof d.dialogs !== 'object' || Array.isArray(d.dialogs)) return false
+  if (!d.tombstones || typeof d.tombstones !== 'object' || Array.isArray(d.tombstones)) return false
+  if (!d.accounts || typeof d.accounts !== 'object' || Array.isArray(d.accounts)) return false
+  if (!d.conversations || typeof d.conversations !== 'object' || Array.isArray(d.conversations)) return false
+  const sessions = new Set()
+  for (const [key, rec] of Object.entries(d.dialogs)) {
+    const code = normalizeDialogCode(key)
+    if (!code || code !== key || !rec || normalizeDialogCode(rec.code) !== key) return false
+    if (!/^session-[A-Za-z0-9-]+$/.test(String(rec.sessionId || '')) || sessions.has(rec.sessionId)) return false
+    if (!['active', 'archived', 'deleted'].includes(rec.status) || typeof rec.titleBase !== 'string') return false
+    sessions.add(rec.sessionId)
+  }
+  for (const [key, t] of Object.entries(d.tombstones)) {
+    if (!d.dialogs[key] || d.dialogs[key].status !== 'deleted' || t.sessionId !== d.dialogs[key].sessionId) return false
+  }
+  return true
 }
 
 function xmlUnescape(s) {
@@ -436,10 +527,23 @@ class Bridge {
     this.stateFile = path.join(config.stateDir, 'plugin', 'state.json')
     this.logFile = path.join(config.logDir, 'plugin.log')
     this.relays = new Map()
-    for (const [code, route] of Object.entries(config.routes || {})) {
-      if (String(code) === '100' || !route?.sessionId) continue
-      this.relays.set(String(code), new DialogRelay(this, { code: String(code), sessionId: route.sessionId }))
-    }
+    this.registryPath = path.join(config.workspaceRoot || '{{WORKSPACE_ROOT}}', 'state', 'registry', 'dialog-registry.json')
+    this.registryCli = path.resolve(path.dirname(config.workerScript), '..', '..', 'wechat-dock', 'code_registry_cli.py')
+    this.registryDoc = null
+    this.registryError = ''
+    this.registryLogged = ''
+    this.mainCode = null
+    this.mainStatus = 'missing'
+    this.registryOps = Promise.resolve()
+    this.titleTimers = new Map()
+    this.titleInFlight = new Set()
+    this.titleWriting = new Set()
+    this.titleAttempts = new Map()
+    this.titleWaitLive = new Set()
+    this.titleSessions = new Map()
+    this.titleMissingLogged = new Set()
+    this.lastPurgeAt = 0
+    this.approvalInbox = null
     this.state = null
     this.worker = null
     this.workerStatusCache = null
@@ -553,6 +657,7 @@ class Bridge {
   start() {
     this.loadState()
     this.initAttributor()
+    this.loadDynamicDialogRoutes()
     this.worker = new WorkerManager({
       config: this.config,
       log: (m) => this.log(m),
@@ -560,6 +665,8 @@ class Bridge {
       onReady: (info) => this.onWorkerReady(info),
       onDisconnect: () => this.onWorkerDisconnect(),
     })
+    this.approvalInbox = new ApprovalInbox(this)
+    this.approvalInbox.start()
     // 会话事件监听（root 级：过滤绑定 sessionId）
     try {
       const off = this.ctx.on('session/event', (session, event) => this.onSessionEvent(session, event))
@@ -581,7 +688,6 @@ class Bridge {
     this.timers.push(t1)
     // 启动 worker
     this.worker.start()
-    for (const relay of this.relays.values()) relay.start()
     if (Number(this.config.outputWindowCheckMs) > 0) {
       const t2 = setInterval(() => { this.checkOutputWindow('periodic') }, Math.max(30000, Number(this.config.outputWindowCheckMs)))
       t2.unref?.()
@@ -596,6 +702,9 @@ class Bridge {
     const t5 = setTimeout(() => { this.checkMainMirror('startup') }, 1200)
     t5.unref?.()
     this.timers.push(t5)
+    const t6 = setInterval(() => { this.loadDynamicDialogRoutes('poll'); this.maybePurgeTombstones() }, 1000)
+    t6.unref?.()
+    this.timers.push(t6)
     // 尽早为活跃会话拍基线（或补处理插件离线期间错过的 turn/end）
     setTimeout(() => this.initSessionTracking(), 30).unref?.()
     this.log(`wechat-bridge started: session=${this.config.sessionId} room=${this.config.roomId} group=${this.config.groupName}`)
@@ -605,8 +714,11 @@ class Bridge {
     if (this.disposed) return
     this.disposed = true
     this.log('wechat-bridge disposing...')
+    try { this.approvalInbox?.dispose() } catch (e) { this.log(`approval inbox dispose failed: ${e?.message || e}`) }
     for (const t of this.timers) { try { clearInterval(t) } catch { /* ignore */ } }
     this.timers = []
+    for (const t of this.titleTimers.values()) { try { clearTimeout(t) } catch { /* ignore */ } }
+    this.titleTimers.clear()
     try { this.offEvent?.() } catch { /* ignore */ }
     try { this.worker?.dispose() } catch { /* ignore */ }
     for (const relay of this.relays?.values() || []) { try { relay.dispose() } catch { /* ignore */ } }
@@ -814,6 +926,8 @@ class Bridge {
   // -------------------------------------------------------------- session events
   onSessionEvent(session, event, fromHeld = false) {
     if (this.disposed) return
+    try { this.approvalInbox?.onSessionEvent(session, event) } catch (e) { this.log(`approval audit observe failed: ${e?.message || e}`) }
+    try { this.observeDialogNaming(session, event) } catch (e) { this.log(`auto-register observe failed: ${e?.message || e}`) }
     for (const relay of this.relays?.values() || []) {
       try { relay.onSessionEvent(session, event) } catch (e) { this.log(`relay event ${event?.type}#${event?.seq} failed: ${e?.stack || e}`) }
     }
@@ -834,14 +948,309 @@ class Bridge {
     this.saveState()
   }
 
+  /** 审批来源只看本轮真实入站归属：绑定微信的 A 正式请求才走微信主路线；B、旧小窗 dsh-only、桌面UI均先原生。 */
+  approvalOriginFor(sessionId) {
+    let st = null
+    if (sessionId === this.config.sessionId) st = this.state
+    else {
+      const relay = [...(this.relays?.values() || [])].find((r) => r.sessionId === sessionId && !r.disposed)
+      if (!relay?.state) return 'desktop-only'
+      st = relay.state
+    }
+    const active = Object.values(st?.activeTurns || {})
+    if (!active.length) return 'desktop-only'
+    active.sort((a, b) => String(b.startedAt || '').localeCompare(String(a.startedAt || '')))
+    const t = active.find((x) => String(x.turn) === String(st.currentTurn)) || active[0]
+    return (Array.isArray(t.keys) && t.keys.length > 0 && !t.noWechatReply) ? 'wechat-a' : 'desktop-only'
+  }
+
   msgIdFor(key) {
     return `wx-${sha1(key).slice(0, 24)}`
+  }
+
+  /** 登记表是运行态路由唯一真值；这里只读快照，所有写入走带文件锁的登记器。 */
+  loadDynamicDialogRoutes(reason = 'poll') {
+    if (this.disposed) return false
+    let doc
+    try {
+      doc = JSON.parse(fs.readFileSync(this.registryPath, 'utf8'))
+      if (!validRegistryDoc(doc)) throw new Error('schema/编号/会话绑定校验失败')
+    } catch (e) {
+      this.registryError = String(e?.message || e)
+      if (this.registryLogged !== this.registryError) {
+        this.registryError && this.log(`REGISTRY frozen: ${this.registryError}; new allocation/rename paused, existing routes kept`)
+        this.registryLogged = this.registryError
+      }
+      return false
+    }
+    if (this.registryLogged) this.log('REGISTRY readable again; dynamic routing resumed from validated snapshot')
+    this.registryError = ''
+    this.registryLogged = ''
+    this.registryDoc = doc
+    const entries = Object.entries(doc.dialogs)
+    const active = entries.filter(([, rec]) => rec.status === 'active')
+    const routes = {}
+    let mainActive = false
+    for (const [code, rec] of active) {
+      routes[code] = { sessionId: rec.sessionId }
+      if (rec.sessionId === this.config.sessionId) { this.mainCode = code; this.mainStatus = 'active'; mainActive = true }
+    }
+    if (!mainActive) {
+      const rec = entries.map(([, r]) => r).find((r) => r.sessionId === this.config.sessionId)
+      this.mainCode = rec ? String(rec.code) : null
+      this.mainStatus = rec ? rec.status : 'missing'
+    }
+    const bySession = new Map([...this.relays.values()].filter((r) => !r.disposed).map((r) => [r.sessionId, r]))
+    const kept = new Set()
+    for (const [code, rec] of active) {
+      if (rec.sessionId === this.config.sessionId) continue
+      let relay = bySession.get(rec.sessionId)
+      if (relay) {
+        if (relay.code !== code) {
+          const old = relay.code
+          if (this.relays.get(old) === relay) this.relays.delete(old)
+          relay.setCode(code)
+          this.log(`DIALOG RENAMED ${old} -> ${code} session=${rec.sessionId} (same relay/state/history)`)
+        }
+        this.relays.set(code, relay)
+      } else {
+        relay = new DialogRelay(this, { code, sessionId: rec.sessionId })
+        this.relays.set(code, relay)
+        relay.start()
+        this.log(`DIALOG ROUTE + ${code} -> ${rec.sessionId}`)
+      }
+      kept.add(rec.sessionId)
+    }
+    for (const [code, relay] of [...this.relays.entries()]) {
+      if (kept.has(relay.sessionId) && !relay.disposed) continue
+      this.relays.delete(code)
+      const rec = entries.map(([, r]) => r).find((r) => r.sessionId === relay.sessionId)
+      relay.retire(rec?.status || 'missing')
+    }
+    this.config.routes = routes
+    // 标题回执失败/进程重启后补写；失败不挡路由。
+    for (const [code, rec] of active) {
+      if (rec.titleStatus !== 'synced') this.scheduleTitleSync(rec.sessionId)
+    }
+    return true
+  }
+
+  registryCliRun(args, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      let child
+      let out = ''
+      let err = ''
+      let settled = false
+      const finish = (val) => { if (!settled) { settled = true; resolve(val) } }
+      try {
+        child = spawn(this.config.pythonExe, [this.registryCli, ...args], {
+          windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8', WECHAT_REGISTRY_WORKSPACE: String(this.config.workspaceRoot || '{{WORKSPACE_ROOT}}'),
+            ...(this.config.registryDshHome ? { WECHAT_REGISTRY_DSH_HOME: String(this.config.registryDshHome) } : {}) },
+        })
+      } catch (e) { finish({ ok: false, error: String(e?.message || e) }); return }
+      const timer = setTimeout(() => { try { child.kill() } catch { /* ignore */ } finish({ ok: false, error: '登记命令超时' }) }, timeoutMs)
+      child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (d) => { out += d }); child.stderr.on('data', (d) => { err += d })
+      child.on('error', (e) => { clearTimeout(timer); finish({ ok: false, error: String(e?.message || e) }) })
+      child.on('close', () => {
+        clearTimeout(timer)
+        let obj = null
+        try { obj = JSON.parse(String(out || '').trim().split('\n').filter(Boolean).pop()) } catch { /* below */ }
+        if (obj && typeof obj === 'object') finish(obj)
+        else finish({ ok: false, error: ('bad registry output: ' + out + ' ' + err).trim().slice(0, 500) })
+      })
+    })
+  }
+
+  queueRegistryOp(label, fn) {
+    this.registryOps = this.registryOps.then(async () => {
+      if (this.disposed) return
+      try { await fn() } catch (e) { this.log(`registry op ${label} failed: ${e?.message || e}`) }
+    })
+    return this.registryOps
+  }
+
+  /** 顶层人类对话的命名/兜底事件：异步串行登记，绝不在 DSH append 发布栈里调用 rename。 */
+  observeDialogNaming(session, event) {
+    if (!session?.id || !event?.type || !isHumanTopLevelSession(session)) return
+    const type = event.type
+    if (type !== 'session/title' && type !== 'turn/end') return
+    // 本次 rename 是插件自己补后缀（含超长标题的第一次截断尝试），不能反向覆盖登记的基础标题。
+    if (type === 'session/title' && this.titleWriting.has(session.id)) return
+    this.titleSessions.set(session.id, session)
+    const raw = type === 'session/title' ? String(event.data?.title || '').trim() : ''
+    this.queueRegistryOp(`observe-${type}-${session.id}`, () => this.handleDialogObservation(session, type, raw))
+  }
+
+  async handleDialogObservation(session, type, observedTitle) {
+    if (this.disposed || !isHumanTopLevelSession(session)) return
+    let title = observedTitle
+    if (type === 'turn/end') {
+      try {
+        const svc = this.ctx?.get?.('sessionTitle')
+        const snap = svc?.get?.(session)
+        title = String(snap?.title || session.title || '').trim()
+      } catch { /* fallback below */ }
+      if (!title) title = '未命名对话'
+    }
+    if (!title) return
+    if (!this.registryDoc && !this.loadDynamicDialogRoutes('before-register')) {
+      this.log(`AUTO REGISTER paused: registry unavailable for session=${session.id}`)
+      return
+    }
+    const h = session.header || {}
+    const kind = (h.origin === 'rewind' || h.isSeeded || h.parentSession) ? 'fork' : 'normal'
+    const out = await this.registryCliRun(['register-dialog', '--session', String(session.id), '--title', title, '--kind', kind])
+    if (this.disposed) return
+    if (!out?.ok) {
+      this.log(`AUTO REGISTER failed session=${session.id}: ${String(out?.error || 'no output').slice(0, 300)}`)
+      return
+    }
+    this.loadDynamicDialogRoutes('after-register')
+    const rec = Object.values(this.registryDoc?.dialogs || {}).find((r) => r.sessionId === session.id)
+    if (!rec || rec.status !== 'active') return
+    if (!out.existing) this.log(`AUTO REGISTER dialog ${String(rec.code)} -> ${session.id} kind=${kind} title=${JSON.stringify(title)} relay=${String(rec.sessionId) === this.config.sessionId ? 'main' : 'started'}`)
+    else if (out.titleChanged) this.log(`AUTO TITLE base updated session=${session.id} code=${rec.code} base=${JSON.stringify(rec.titleBase)}`)
+    this.titleWaitLive.delete(session.id)
+    this.titleMissingLogged.delete(session.id)
+    this.scheduleTitleSync(session, 0, true)
+  }
+
+  scheduleTitleSync(sessionOrId, delay, resetAttempts = false) {
+    const id = typeof sessionOrId === 'string' ? sessionOrId : sessionOrId?.id
+    if (this.disposed || !id) return
+    if (typeof sessionOrId === 'object' && sessionOrId) this.titleSessions.set(id, sessionOrId)
+    if (resetAttempts) { this.titleAttempts.delete(id); this.titleWaitLive.delete(id) }
+    if (this.titleTimers.has(id) || this.titleInFlight.has(id) || this.titleWaitLive.has(id)) return
+    const attempt = this.titleAttempts.get(id) || 0
+    if (attempt >= 6) return
+    const wait = delay === undefined ? [0, 80, 250, 800, 2000, 5000][Math.min(attempt, 5)] : delay
+    const timer = setTimeout(() => {
+      this.titleTimers.delete(id)
+      this.attemptTitleSync(id).catch((e) => this.log(`AUTO TITLE worker failed ${id}: ${e?.message || e}`))
+    }, wait)
+    timer.unref?.()
+    this.titleTimers.set(id, timer)
+  }
+
+  async attemptTitleSync(id) {
+    if (this.disposed || this.titleInFlight.has(id)) return
+    const rec = Object.values(this.registryDoc?.dialogs || {}).find((r) => r.sessionId === id && r.status === 'active')
+    if (!rec) return
+    const code = String(rec.code)
+    let session = this.titleSessions.get(id)
+    if (!session) {
+      try { session = this.ctx?.get?.('agents')?.get?.(id)?.session } catch { /* below */ }
+    }
+    if (!session) {
+      // DSH 的 sessionTitle.rename 只接受在线会话。历史可见对话补标题时让 DSH 官方解析器按需恢复一次；
+      // 只恢复会话、改显示名并写持久标题事件，不注入消息，不触发模型回合。
+      try {
+        const sc = this.ctx?.get?.('sessionController')
+        if (sc && typeof sc.resolveAgent === 'function') {
+          this.titleWaitLive.add(id)
+          const resolved = await sc.resolveAgent(id)
+          if (resolved?.agent?.session) {
+            session = resolved.agent.session
+            this.titleSessions.set(id, session)
+            this.titleWaitLive.delete(id)
+            this.log(`AUTO TITLE cold session resolved for suffix ${id}/${code}`)
+          } else if (resolved?.error) {
+            const msg = String(resolved.error?.message || resolved.error).slice(0, 220)
+            if (!this.titleMissingLogged.has(id)) this.log(`AUTO TITLE cannot resolve ${id}/${code}: ${msg}; route stays active`)
+          }
+        }
+      } catch (e) {
+        if (!this.titleMissingLogged.has(id)) this.log(`AUTO TITLE resolve failed ${id}/${code}: ${String(e?.message || e).slice(0, 220)}; route stays active`)
+      }
+    }
+    if (!session) {
+      this.titleWaitLive.add(id)
+      if (!this.titleMissingLogged.has(id)) {
+        this.titleMissingLogged.add(id)
+        this.log(`AUTO TITLE waiting for live session ${id}/${code}; route stays active`)
+      }
+      return
+    }
+    this.titleSessions.set(id, session)
+    let retry = false
+    this.titleInFlight.add(id)
+    try {
+      const svc = this.ctx?.get?.('sessionTitle')
+      if (!svc || typeof svc.rename !== 'function' || typeof svc.get !== 'function') throw new Error('sessionTitle service unavailable')
+      const suffix = `（${code}）`
+      const base = dialogBaseTitle(rec.titleBase)
+      const suffixStyle = `${base}${suffix}`
+      // 不侵入 DSH 的侧栏布局：估算尾部编号会被省略的标题才把编号前置，短标题和原有编号保持尾插。
+      const prefixStyle = estimatedTitleWidth(suffixStyle) > 185
+      let desired = prefixStyle ? `${suffix}${base}` : suffixStyle
+      const snapTitle = (x) => String((typeof x === 'string' ? x : x?.title) || '').trim()
+      const svcCurrent = () => snapTitle(svc.get(session)?.title)
+      let rendered = svcCurrent()
+      if (rendered !== desired) {
+        let res
+        this.titleWriting.add(id)
+        try { res = svc.rename(session, desired) } finally { this.titleWriting.delete(id) }
+        rendered = snapTitle(res)
+        if (rendered !== desired && prefixStyle) {
+          // 前置编号后即使长标题尾部被 DSH 截短，编号仍在最前；登记保留完整基础标题。
+          if (!rendered.startsWith(suffix)) throw new Error(`prefix code missing after title normalization: ${JSON.stringify(rendered)}`)
+        } else if (rendered !== desired) {
+          // DSH 按 UTF-8 字节限制标题；原基础名过长时，保编号后缀、缩短显示前缀，登记真值不改。
+          const budget = Buffer.byteLength(rendered, 'utf8') - Buffer.byteLength(suffix, 'utf8') - 4
+          let short = ''
+          for (const ch of base) {
+            if (Buffer.byteLength(short + ch, 'utf8') > Math.max(1, budget)) break
+            short += ch
+          }
+          short = short.trim()
+          if (!short) throw new Error('title byte budget too small for numeric suffix')
+          desired = `${short}${suffix}`
+          this.titleWriting.add(id)
+          try { res = svc.rename(session, desired) } finally { this.titleWriting.delete(id) }
+          rendered = snapTitle(res)
+          if (rendered !== desired) throw new Error(`rename normalized to a different title (desired bytes=${Buffer.byteLength(desired, 'utf8')}, got bytes=${Buffer.byteLength(rendered, 'utf8')})`)
+        }
+      }
+      if (!rendered) throw new Error('title service returned empty title')
+      this.log(`AUTO TITLE synced session=${id} code=${code} rendered=${JSON.stringify(rendered)}`)
+      this.titleAttempts.delete(id)
+      this.titleMissingLogged.delete(id)
+      await this.queueRegistryOp(`title-receipt-${id}`, async () => {
+        const out = await this.registryCliRun(['mark-title', '--session', id, '--code', code, '--rendered', rendered])
+        if (!out?.ok) this.log(`TITLE RECEIPT not saved session=${id}/${code}: ${out?.error || 'unknown'}; will retry`)
+        if (!this.disposed) this.loadDynamicDialogRoutes('title-receipt')
+      })
+    } catch (e) {
+      const n = (this.titleAttempts.get(id) || 0) + 1
+      this.titleAttempts.set(id, n)
+      this.log(`AUTO TITLE retry ${n}/6 session=${id}/${code}: ${String(e?.message || e).slice(0, 240)}`)
+      retry = true
+    } finally {
+      this.titleInFlight.delete(id)
+      if (retry && !this.disposed) this.scheduleTitleSync(id)
+    }
+  }
+
+  maybePurgeTombstones() {
+    const now = Date.now()
+    if (now - this.lastPurgeAt < 60000) return
+    const tombs = Object.entries(this.registryDoc?.tombstones || {})
+    if (!tombs.some(([, t]) => Number(t.expiresAt || 0) * 1000 <= now)) return
+    this.lastPurgeAt = now
+    this.queueRegistryOp('purge-tombstones', async () => {
+      const out = await this.registryCliRun(['purge-tombstones'])
+      if (out?.ok) { if (!this.disposed) this.loadDynamicDialogRoutes('purged') }
+      else this.log(`PURGE tombstones deferred: ${out?.error || 'unknown'}`)
+    })
   }
 
   activeTurn(turn) {
     const st = this.state
     if (!st.activeTurns[turn]) {
-      st.activeTurns[turn] = { turn, keys: [], msgIds: [], lastAssistantSeq: 0, lastAssistantText: '', startedAt: nowIso(), noWechatReply: false }
+      st.activeTurns[turn] = { turn, keys: [], msgIds: [], lastAssistantSeq: 0, lastAssistantText: '', startedAt: nowIso(), noWechatReply: false,
+        replyCode: String(this.mainCode || '100') }
     }
     return st.activeTurns[turn]
   }
@@ -933,6 +1342,7 @@ class Bridge {
     const isWechat = channel === CHANNEL.WECHAT
     const noWechatReply = !!t.noWechatReply
     const finalText = String(t.lastAssistantText || '').trim()
+    const replyCode = String(t.replyCode || this.mainCode || '100')
     const fin = {
       turn,
       reason: reasonKind,
@@ -954,11 +1364,16 @@ class Bridge {
     if (reasonKind === 'completed' || reasonKind === 'max-tokens') {
       if (finalText) {
         if (isWechat && !noWechatReply) {
-          const r = this.enqueueReply(finalText, turn, { origin: 'turn-reply', destination: 'ai-acceptance' })
-          fin.action = r === 'queued' ? 'reply-queued' : `reply-${r}`
+          if (this.mainStatus !== 'active') {
+            fin.action = `suppressed-main-${this.mainStatus}`
+            this.log(`turn ${turn} NOT sent to WeChat: main dialog status=${this.mainStatus} code=${replyCode}`)
+          } else {
+            const r = this.enqueueReply(finalText, turn, { origin: 'turn-reply', destination: 'ai-acceptance', routeCode: replyCode })
+            fin.action = r === 'queued' ? 'reply-queued' : `reply-${r}`
+          }
         } else if (noWechatReply) {
           fin.action = 'suppressed-dsh-only'
-          this.log(`turn ${turn} NOT sent to WeChat: B100 says DSH-only reply`)
+          this.log(`turn ${turn} NOT sent to WeChat: B${replyCode} says DSH-only reply`)
         } else {
           fin.action = `suppressed-${channel}`
           this.log(`turn ${turn} NOT sent to WeChat: channel=${channel} why=${attr.reason || '?'} (${String(attr.detail || '').slice(0, 300)})`)
@@ -969,7 +1384,7 @@ class Bridge {
       }
     } else if (reasonKind === 'forked') {
       fin.action = 'ignored-fork'
-    } else if (isWechat && !noWechatReply) {
+    } else if (isWechat && !noWechatReply && this.mainStatus === 'active') {
       const label = {
         aborted: '回合被取消',
         error: '处理过程出错',
@@ -977,7 +1392,7 @@ class Bridge {
         interrupted: '回合被中断',
       }[reasonKind] || `未正常完成（${reasonKind}）`
       const notice = `【{{INBOUND_GROUP_NAME}}通道】你发来的消息已收到，但总控${label}，这次没有拿到最终答复。请稍后重发消息再试。`
-      const r = this.enqueueReply(notice, turn, { origin: 'failure-notice', destination: 'ai-acceptance' })
+      const r = this.enqueueReply(notice, turn, { origin: 'failure-notice', destination: 'ai-acceptance', routeCode: replyCode })
       fin.action = r === 'queued' ? 'notice-queued' : `notice-${r}`
     } else {
       fin.action = `ignored-${channel}-failure`
@@ -991,16 +1406,17 @@ class Bridge {
   /** 把最终答复/失败提示切成段放进 outbox。返回 'queued' 或去重原因。 */
   enqueueReply(text, turn, opts = {}) {
     const st = this.state
-    const routeCode = String(opts.routeCode || '100')
+    const routeCode = normalizeDialogCode(opts.routeCode || this.mainCode || '100')
+    if (!routeCode) return 'invalid-route-code'
     const turnKey = `${routeCode}:${turn}`
     if (st.repliedTurns[turnKey]) return 'duplicate-turn'
-    if (st.outbox.some((e) => String(e.routeCode || '100') === routeCode && e.sourceTurn === turn && (e.origin === 'turn-reply' || e.origin === 'failure-notice'))) return 'duplicate-outbox'
+    if (st.outbox.some((e) => String(e.routeCode || this.mainCode || '100') === routeCode && e.sourceTurn === turn && (e.origin === 'turn-reply' || e.origin === 'failure-notice'))) return 'duplicate-outbox'
     const whole = String(text ?? '').replace(/\r\n/g, '\n').trim()
     const parts = this.config.chunkChars > 0 ? chunkText(whole, this.config.chunkChars) : (whole ? [whole] : [])
     if (!parts.length) return 'empty'
     // C 开头+对话框代号 的出站硬校验：A 类正式回复必须由模型自己写成 C<代号> + 换行 + 正文；代码不代写、不去掉。
     const prefix = `C${routeCode}`
-    if (opts.destination === 'ai-acceptance' && opts.origin === 'turn-reply' && !String(text ?? '').startsWith(prefix + '\n')) {
+    if (opts.destination === 'ai-acceptance' && opts.origin === 'turn-reply' && !matchesReplyCode(text, routeCode)) {
       this.log(`OUTBOUND blocked: missing ${prefix}\\n prefix for route ${routeCode} turn ${turn} (not sent to WeChat)`)
       return `missing-${prefix.toLowerCase()}-prefix`
     }
@@ -1037,8 +1453,35 @@ class Bridge {
     setTimeout(() => { this.pumpOutbox() }, 20).unref?.()
   }
 
-  /** 主号窗口发送：默认发到「{{REPLY_GROUP_NAME}}」（A 类回复）；也可传目标和 room 用来快速回{{INBOUND_GROUP_NAME}}。 */
-  sendAiAcceptance(text, target = '{{REPLY_GROUP_NAME}}', room = '{{REPLY_ROOM_ID}}') {
+  /** 审批信箱/结果提示的独立出站条目：与模型回合无关，由宿主定时泵在{{INBOUND_GROUP_NAME}}后台发送。 */
+  enqueueApprovalNotice(text, routeCode, origin = 'approval-request', token = null) {
+    const st = this.state
+    const body = String(text ?? '').trim()
+    if (!st || !body) return null
+    const id = `${origin}-${randomUUID().slice(0, 12)}`
+    st.outbox.push({
+      id, kind: 'text', origin, sourceTurn: null, part: 1, parts: 1, destination: 'ai-acceptance', routeCode: String(routeCode ?? ''),
+      approvalToken: token || null, text: body, chars: body.length, state: 'pending', attempts: 0,
+      createdAt: nowIso(), error: null, echo: null,
+    })
+    this.trimState()
+    this.saveState()
+    this.schedulePumpOutbox()
+    return id
+  }
+
+  /** 只撤销尚未提交的通知；已经进入发送中的保留，由发送器自己的回声/结果确认。 */
+  cancelPendingApprovalNotice(id) {
+    if (!id || !this.state) return false
+    const i = this.state.outbox.findIndex((e) => e.id === id && e.state === 'pending')
+    if (i < 0) return false
+    this.state.outbox.splice(i, 1)
+    this.saveState()
+    return true
+  }
+
+  /** 主号发送 A 类正式回复：默认发回配置的输出群（V2.2 与输入同为{{INBOUND_GROUP_NAME}}）；显式传 target/room 可覆盖。 */
+  sendAiAcceptance(text, target = (this.config.outputGroupName || this.config.groupName), room = (this.config.outputRoomId || this.config.roomId)) {
     return new Promise((resolve) => {
       let out = ''
       let err = ''
@@ -1087,22 +1530,27 @@ class Bridge {
     try { this.worker?.notify({ id: `ack-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`, cmd: 'ack', key }) } catch { /* ignore */ }
   }
 
-  /** 小窗手动发送现在只发用户原文（无 Dxx 标记）。用 dock 侧车写的短暂台账识别这些自发回声，
-   * 既不把正文改脏，也不让桥把自己的消息误判成“格式不对”。 */
+  /** 输入/输出合并到{{INBOUND_GROUP_NAME}}后，主号自己发出的正式回复也会被轮询到。发送器在提交前写持久意图、
+   * 确认后写 DB 回声键；这里和 dock-outbound 台账一起识别自发消息，绝不送回模型或回“格式不对”。 */
   isDockOutboundEcho(msg) {
     try {
       if (String(msg?.type || '') !== '文本' || Number(msg?.sender_id || 0) !== 2) return false
-      // 用户明确输入给桥的路由命令（A/B + 已登记三位代号）必须原样送进对应 DSH 对话，不能当回声吞掉。
-      const asCommand = parseInboundCode(msg.text, Object.keys(this.config.routes || { 100: true }))
+      // 用户从主号桌面手动输入的路由命令（A/B + 数字）仍可送到对应 DSH 对话，不能当回声吞掉。
+      const asCommand = parseInboundCode(msg.text, null)
       if (asCommand && (asCommand.flag === 'A' || asCommand.flag === 'B')) return false
-      const file = path.join(this.config.stateDir, 'worker', 'dock-outbound.json')
-      if (!fs.existsSync(file)) return false
-      const obj = JSON.parse(fs.readFileSync(file, 'utf8'))
       const key = `${msg.shard || ''}|${msg.local_id}|${msg.seq}`
       const now = Date.now() / 1000
-      if (Array.isArray(obj.confirmed) && obj.confirmed.some((x) => x?.key === key && now - Number(x.at || 0) < 300)) return true
       const room = msg.roomId || this.config.roomId
-      return Array.isArray(obj.intents) && obj.intents.some((x) => x?.room === room && String(x.text || '') === String(msg.text || '').trim() && now - Number(x.at || 0) < 120)
+      for (const name of ['dock-outbound.json', 'bridge-outbound.json']) {
+        try {
+          const file = path.join(this.config.stateDir, 'worker', name)
+          if (!fs.existsSync(file)) continue
+          const obj = JSON.parse(fs.readFileSync(file, 'utf8'))
+          if (Array.isArray(obj.confirmed) && obj.confirmed.some((x) => x?.key === key && now - Number(x.at || 0) < 300)) return true
+          if (Array.isArray(obj.intents) && obj.intents.some((x) => x?.room === room && String(x.text || '') === String(msg.text || '').trim() && now - Number(x.at || 0) < 120)) return true
+        } catch { /* 单份台账瞬时不可读不阻断另一份检查 */ }
+      }
+      return false
     } catch { return false }
   }
 
@@ -1110,6 +1558,8 @@ class Bridge {
     if (this.disposed) return
     const msg = envelope?.msg
     if (!msg || !msg.key) return
+    // 收到消息先重读已提交登记快照，避免 CLI 刚改号/归档的一秒内仍按旧路由放行。
+    this.loadDynamicDialogRoutes('inbound')
     const st = this.state
     if (msg.roomId && msg.roomId !== this.config.roomId) {
       this.log(`REJECT inbound from unexpected room ${msg.roomId} (key=${msg.key}); acking to drop`)
@@ -1125,7 +1575,24 @@ class Bridge {
       st.seenInbound[msg.key] = { state: 'ignored-dock-outbound', type: String(msg.type || ''), at: nowIso(), textPreview: String(msg.text ?? '').slice(0, 120) }
       this.saveState()
       this.ack(msg.key)
-      this.log(`INBOUND ignored own dock-sent message echo: key=${msg.key}`)
+      this.log(`INBOUND ignored own outbound echo (dock/bridge ledger): key=${msg.key}`)
+      return
+    }
+    // 审批答复止于宿主：识别为审批消息后绝不送进 AI，也不与 A/B/C 协议混用。
+    try {
+      const approval = this.approvalInbox?.handleInbound(msg)
+      if (approval?.handled) {
+        st.seenInbound[msg.key] = { state: `handled-approval-${approval.action || 'command'}`, type: String(msg.type || ''), at: nowIso(),
+          ...(approval.token ? { approvalToken: approval.token, outcome: approval.outcome || null } : {}), textPreview: String(msg.text ?? '').slice(0, 80) }
+        this.trimState()
+        this.saveState()
+        this.ack(msg.key)
+        this.log(`APPROVAL inbound handled action=${approval.action || 'none'} token=${approval.token || '-'} outcome=${approval.outcome || '-'} key=${msg.key}`)
+        return
+      }
+    } catch (e) {
+      this.log(`approval inbound recognition failed (fail closed, not injected): ${String(e?.stack || e).slice(0, 500)}`)
+      this.ack(msg.key)
       return
     }
     const typ = String(msg.type || '')
@@ -1170,7 +1637,7 @@ class Bridge {
       this.log(`INBOUND ignored user dock message (${incomingHeader}); not injected, no auto-reply`)
       return
     }
-    const parsed = parseInboundCode(msg.text, Object.keys(this.config.routes || { 100: true }))
+    const parsed = parseInboundCode(msg.text, null)
     if (!parsed) {
       st.seenInbound[msg.key] = {
         state: 'rejected-format', type: typ, at: nowIso(),
@@ -1181,6 +1648,29 @@ class Bridge {
       this.log(`INBOUND rejected format (must be "A|B + registered dialog code + \\n + content"): key=${msg.key}`)
       this.enqueueFormatError()
       return
+    }
+    if (parsed.flag === 'A' || parsed.flag === 'B') {
+      const rec = Object.values(this.registryDoc?.dialogs || {}).find((r) => String(r.code) === String(parsed.code))
+      if (!rec && !this.registryDoc) {
+        st.seenInbound[msg.key] = { state: 'rejected-registry-unavailable', routeCode: parsed.code, at: nowIso() }
+        this.saveState(); this.ack(msg.key)
+        this.log(`INBOUND refused ${parsed.flag}${parsed.code}: dialog registry unavailable`)
+        return
+      }
+      if (rec && rec.status === 'archived') {
+        st.seenInbound[msg.key] = { state: 'rejected-archived', routeCode: parsed.code, at: nowIso() }
+        this.saveState(); this.ack(msg.key)
+        this.log(`INBOUND refused ${parsed.flag}${parsed.code}: dialog archived; not injected, no pending turn`)
+        this.notifyFailure(`对话 ${parsed.code} 已归档，这条消息没有送入。请先在 DSH 中恢复该对话后再发送。`)
+        return
+      }
+      if (!rec || rec.status !== 'active') {
+        st.seenInbound[msg.key] = { state: 'rejected-unregistered', routeCode: parsed.code, at: nowIso() }
+        this.saveState(); this.ack(msg.key)
+        this.log(`INBOUND refused ${parsed.flag}${parsed.code}: code not active/registered (deleted codes enter cooldown)`)
+        this.enqueueFormatError()
+        return
+      }
     }
     const attachments = Array.isArray(st.pendingMedia) ? st.pendingMedia.splice(0) : []
     for (const a of attachments) {
@@ -1214,6 +1704,7 @@ class Bridge {
       attempts: 0,
       attachments,
       replyPolicy: (parsed.flag === 'B' || parsed.flag === 'D') ? 'dsh-only' : 'wechat-after-review',
+      routeCode: parsed.code,
     }
     st.queue.push(item)
     this.trimState()
@@ -1231,7 +1722,7 @@ class Bridge {
       ? '[通道提示：这是用户从 DSH 微信小窗发到「{{INBOUND_GROUP_NAME}}」（位号 01）的消息，由小窗自动加了 D01。它属于小窗特权输入，无需 A/B 格式；只需要在 DSH 回复，不要自动发回微信。]'
       : item.replyPolicy === 'dsh-only'
         ? `[通道提示：这是绑定用户从微信群「{{INBOUND_GROUP_NAME}}」用 ${tag} 发来的消息。B 表示只需在 DSH 界面用普通文字回复，不要以 C 开头，最终答复不会发回微信群，也不要调用 wechat_send_file 往微信发东西。]`
-        : `[通道提示：这是绑定用户从微信群「{{INBOUND_GROUP_NAME}}」用 ${tag} 发来的消息。A 表示需要把最终答复发回微信端：你的最终可见答复必须自己写成 C${item.code} + 换行 + 正文（代码会硬校验，不代写不去掉），代码会由主号发到「{{REPLY_GROUP_NAME}}」群（不是{{INBOUND_GROUP_NAME}}）。请直接处理；此路径不要调用 wechat_send_file 往微信发东西。]`
+        : `[通道提示：这是绑定用户从微信群「${this.config.groupName}」用 ${tag} 发来的消息。A 表示需要把最终答复发回微信端：你的最终可见答复必须自己写成 C${item.code} + 换行 + 正文（代码会硬校验，不代写不去掉），代码会由主号发到「${this.config.outputGroupName}」群（与输入同一个群，指令和回复会出现在这里）。请直接处理；此路径不要调用 wechat_send_file 往微信发东西。]`
     let body = item.text
     if (atts.length > 0) {
       const blocks = atts.map((a, i) => {
@@ -1298,6 +1789,7 @@ class Bridge {
           this.saveState()
           continue
         }
+        if (this.mainCode) item.code = String(this.mainCode)
         const text = this.buildInboundText(item)
         const message = deepFreeze({
           id: msgId,
@@ -1373,7 +1865,7 @@ class Bridge {
     try {
       const id = `notice-conn-${randomUUID().slice(0, 8)}`
       this.state.outbox.push({
-        id, kind: 'text', origin: 'failure-notice', sourceTurn: null, part: 1, parts: 1,
+        id, kind: 'text', origin: 'failure-notice', sourceTurn: null, part: 1, parts: 1, destination: 'ai-acceptance',
         text: `【{{INBOUND_GROUP_NAME}}通道】${text}`.slice(0, 1000), chars: 0, state: 'pending', attempts: 0,
         createdAt: nowIso(), error: null, echo: null,
       })
@@ -1523,6 +2015,10 @@ class Bridge {
     let changed = false
     for (const entry of this.state.outbox) {
       if (entry.state !== 'sending' && entry.state !== 'pending') continue
+      // V2.2：ai-acceptance 已改由独立后台发送器（send_ai_acceptance.py）同步确认，
+      // 不再写入旧 worker 的 outbound ledger。旧 worker 的 status 中永远没有它，
+      // 不能因此把仍在发送的条目翻回 pending（会重复发送），也不能干涉失败态。
+      if (entry.destination === 'ai-acceptance') continue
       const match = recent.find((o) => o.client_id === entry.id)
       if (!match) {
         if (entry.state === 'sending') {
@@ -1604,7 +2100,7 @@ class Bridge {
           entry.error = null
           this.state.stats.repliesSent = (this.state.stats.repliesSent || 0) + 1
           this.saveState()
-          this.log(`OUTBOX SENT ${entry.id} (turn=${entry.sourceTurn} part=${entry.part}/${entry.parts} chars=${entry.chars}) echo=${entry.echo?.key || '?'}`)
+          this.log(`OUTBOX SENT ${entry.id} (turn=${entry.sourceTurn} part=${entry.part}/${entry.parts} chars=${entry.chars} to=${this.config.outputGroupName}) echo=${entry.echo?.key || '?'}`)
         } else {
           entry.state = 'failed'
           entry.error = String(res?.error || 'unknown worker failure').slice(0, 500)
@@ -1652,6 +2148,7 @@ class Bridge {
       },
       outputWindow: this.outputWindowLast,
       mainMirror: this.mainMirrorLast,
+      approval: this.approvalInbox?.status?.() || { enabled: false, pending: [], recent: [] },
       lastEventSeq: st.lastEventSeq,
       baselineAt: st.baselineAt,
       inbound: {
@@ -1877,7 +2374,19 @@ class DialogRelay {
     this.config = bridge.config
     this.code = String(code)
     this.sessionId = sessionId
-    this.stateFile = path.join(this.config.stateDir, 'plugin', `dialog-${this.code}.json`)
+    const dir = path.join(this.config.stateDir, 'plugin')
+    this.stateFile = path.join(dir, `dialog-${this.code}.json`)
+    try {
+      if (fs.existsSync(this.stateFile)) {
+        const prev = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'))
+        if (prev?.sessionId !== sessionId) this.stateFile = path.join(dir, `dialog-${this.code}-${sha1(sessionId).slice(0, 10)}.json`)
+      } else if (fs.existsSync(dir)) {
+        // 改号后保留原状态（队列/基线/去重）；按 sessionId 找回旧的 dialog-<旧号>.json。
+        const old = fs.readdirSync(dir).filter((n) => /^dialog-.*\.json$/.test(n)).map((n) => path.join(dir, n))
+          .find((p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8'))?.sessionId === sessionId } catch { return false } })
+        if (old) this.stateFile = old
+      }
+    } catch { /* 命名冲突由 loadState 的 sessionId 校验兜底 */ }
     this.state = null
     this.attributor = null
     this.attributorSeeded = false
@@ -1887,6 +2396,42 @@ class DialogRelay {
   }
 
   log(msg) { this.bridge.log(`[dialog ${this.code}] ${msg}`) }
+
+  setCode(code) {
+    this.code = String(code)
+    if (this.state) { this.state.code = this.code; this.saveState() }
+  }
+
+  /** 归档只停路由/取消待执行任务；删除同样先停，墓碑清理由受保护命令完成。状态文件留作恢复。 */
+  retire(status) {
+    if (this.disposed) return
+    this.disposed = true
+    const st = this.state
+    const bridgeState = this.bridge.state
+    let droppedInbound = 0
+    let droppedOutbox = 0
+    if (st) {
+      for (const item of st.queue || []) {
+        const info = bridgeState?.seenInbound?.[item.key]
+        if (info) { info.state = 'cancelled-dialog-' + status; info.at = nowIso() }
+        droppedInbound++
+      }
+      st.queue = []
+      st.activeTurns = {}
+      st.currentTurn = null
+      this.saveState()
+    }
+    if (bridgeState) {
+      const kept = []
+      for (const e of bridgeState.outbox) {
+        if (String(e.routeCode || '') === this.code && e.state === 'pending') droppedOutbox++
+        else kept.push(e)
+      }
+      bridgeState.outbox = kept
+      this.bridge.saveState()
+    }
+    this.log(`ROUTE retired status=${status}; cancelled inbound=${droppedInbound} pendingOutbox=${droppedOutbox}; sending-if-any waits for confirmation`)
+  }
 
   loadState() {
     fs.mkdirSync(path.dirname(this.stateFile), { recursive: true })
@@ -1977,6 +2522,9 @@ class DialogRelay {
   syncAgentSession(agent, why) {
     const session = agent?.session
     if (!session) return
+    this.bridge.titleWaitLive.delete(this.sessionId)
+    const rec = Object.values(this.bridge.registryDoc?.dialogs || {}).find((r) => r.sessionId === this.sessionId && r.status === 'active')
+    if (rec && rec.titleStatus !== 'synced') this.bridge.scheduleTitleSync(session, 0)
     const nextSeq = Number(session.seq)
     if (this.state.lastEventSeq === null || typeof this.state.lastEventSeq !== 'number') {
       const base = Number.isFinite(nextSeq) ? Math.max(-1, nextSeq - 1) : -1
@@ -2016,6 +2564,8 @@ class DialogRelay {
       agent = handle.agent
     } else throw new Error('agents/sessionController service unavailable')
     this.syncAgentSession(agent, 'resume')
+    this.bridge.titleWaitLive.delete(this.sessionId)
+    this.bridge.scheduleTitleSync(agent.session, 0)
     return agent
   }
 
@@ -2069,6 +2619,7 @@ class DialogRelay {
           this.saveState(); this.bridge.saveState()
           continue
         }
+        item.code = String(this.code)
         const text = this.bridge.buildInboundText(item)
         const message = deepFreeze({ id: msgId, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
         st.msgIndex[msgId] = item.key
@@ -2107,7 +2658,8 @@ class DialogRelay {
 
   activeTurn(turn) {
     const st = this.state
-    if (!st.activeTurns[turn]) st.activeTurns[turn] = { turn, keys: [], msgIds: [], lastAssistantSeq: 0, lastAssistantText: '', startedAt: nowIso(), noWechatReply: false }
+    if (!st.activeTurns[turn]) st.activeTurns[turn] = { turn, keys: [], msgIds: [], lastAssistantSeq: 0, lastAssistantText: '', startedAt: nowIso(), noWechatReply: false,
+      replyCode: String(this.code) }
     return st.activeTurns[turn]
   }
 
@@ -2178,17 +2730,23 @@ class DialogRelay {
     const isWechat = channel === CHANNEL.WECHAT
     const noWechatReply = !!t.noWechatReply
     const finalText = String(t.lastAssistantText || '').trim()
+    const replyCode = String(t.replyCode || this.code)
     const fin = { turn, reason: reasonKind, isWechat, noWechatReply, channel, channelReason: attr.reason || '', wechatKeys: [...(t.keys || [])], hasText: !!finalText, textLen: finalText.length, at: nowIso(), action: 'none' }
     st.finishedTurns[turn] = fin
     this.log(`turn/end turn=${turn} reason=${reasonKind} channel=${channel} why=${attr.reason || '?'} isWechat=${isWechat} noWechatReply=${noWechatReply} keys=${(t.keys || []).length} finalTextLen=${finalText.length}`)
     if (reasonKind === 'completed' || reasonKind === 'max-tokens') {
       if (finalText) {
         if (isWechat && !noWechatReply) {
-          const r = this.bridge.enqueueReply(finalText, turn, { origin: 'turn-reply', destination: 'ai-acceptance', routeCode: this.code })
-          fin.action = r === 'queued' ? 'reply-queued' : `reply-${r}`
+          if (this.bridge.mainStatus !== 'active') {
+            fin.action = 'suppressed-output-unavailable'
+            this.log(`turn ${turn} NOT sent to WeChat: output main dialog status=${this.bridge.mainStatus}`)
+          } else {
+            const r = this.bridge.enqueueReply(finalText, turn, { origin: 'turn-reply', destination: 'ai-acceptance', routeCode: replyCode })
+            fin.action = r === 'queued' ? 'reply-queued' : `reply-${r}`
+          }
         } else if (noWechatReply) {
           fin.action = 'suppressed-dsh-only'
-          this.log(`turn ${turn} NOT sent to WeChat: B${this.code} says DSH-only reply`)
+          this.log(`turn ${turn} NOT sent to WeChat: B${replyCode} says DSH-only reply`)
         } else {
           fin.action = `suppressed-${channel}`
           this.log(`turn ${turn} NOT sent to WeChat: channel=${channel} why=${attr.reason || '?'}`)
@@ -2196,9 +2754,9 @@ class DialogRelay {
       } else fin.action = 'no-visible-text'
     } else if (reasonKind === 'forked') {
       fin.action = 'ignored-fork'
-    } else if (isWechat && !noWechatReply) {
-      const notice = `【{{INBOUND_GROUP_NAME}}通道】你发给 ${this.code} 号对话的消息已收到，但这一轮未正常完成（${reasonKind}），这次没有拿到最终答复。请稍后重发再试。`
-      const r = this.bridge.enqueueReply(notice, turn, { origin: 'failure-notice', destination: 'ai-acceptance', routeCode: this.code })
+    } else if (isWechat && !noWechatReply && this.bridge.mainStatus === 'active') {
+      const notice = `【{{INBOUND_GROUP_NAME}}通道】你发给 ${replyCode} 号对话的消息已收到，但这一轮未正常完成（${reasonKind}），这次没有拿到最终答复。请稍后重发再试。`
+      const r = this.bridge.enqueueReply(notice, turn, { origin: 'failure-notice', destination: 'ai-acceptance', routeCode: replyCode })
       fin.action = r === 'queued' ? 'notice-queued' : `notice-${r}`
     } else fin.action = `ignored-${channel}-failure`
     // 裁剪
@@ -2232,4 +2790,4 @@ export function apply(ctx, rawConfig = {}) {
 }
 
 // 供本地单测/回放使用（Cordis 插件入口仍然只是 apply；额外命名导出不影响加载）。
-export { Bridge, DialogRelay, emptyState, resolveConfig, parseInboundCode }
+export { Bridge, DialogRelay, emptyState, resolveConfig, parseInboundCode, normalizeDialogCode, matchesReplyCode, isHumanTopLevelSession, estimatedTitleWidth }

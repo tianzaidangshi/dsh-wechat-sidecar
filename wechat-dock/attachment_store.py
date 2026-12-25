@@ -101,6 +101,8 @@ def _record(room, local_id, kind, path, extra=None):
                 _save_manifest(obj)
         except Exception:
             pass
+    rec = obj.get("%s|%s" % (room, local_id)) or {}
+    return Path(rec.get("filePath") or str(p))
 
 
 def find_materialized(room, local_id, kind=None):
@@ -247,8 +249,12 @@ def materialize(db, room: str, local_id: int, kind: str, trigger: str, *, shard:
         raise AttachmentError("未授权的下载触发：%r；只有用户显式点击/要求才可下载" % trigger)
     kind = {"card": "file"}.get(kind, kind)
     existing = find_materialized(room, int(local_id), kind)
-    if existing:
+    # 旧记录里的 full 可能只是微信 .dat 压缩档；mid 更是明确的压缩档。
+    # 它们先保留作本次兜底，但要再看一眼后来是否已有 _h.dat 原件可无感升级。
+    upgradable = kind == "image" and existing and existing.get("tier") in ("full", "mid", "mid-preview")
+    if existing and not upgradable:
         res = {"ok": True, "kind": kind, "filePath": existing["filePath"], "size": existing.get("size")}
+        if kind == "image": res["tier"] = existing.get("tier") or "cached"
         if kind == "voice": res["text"] = existing.get("transcript", "")
         if kind == "file": res["name"] = existing.get("name") or os.path.basename(existing["filePath"])
         return res
@@ -271,9 +277,15 @@ def materialize(db, room: str, local_id: int, kind: str, trigger: str, *, shard:
                         p.unlink()
                     except Exception:
                         pass
-                    _record(room, local_id, "image", dup, {"tier": "dedupe-reuse", "sha256": digest})
-                    return {"ok": True, "kind": "image", "filePath": dup, "size": Path(dup).stat().st_size, "tier": "dedupe-reuse"}
-                _record(room, local_id, "image", p, {"tier": tier}); return {"ok": True, "kind": "image", "filePath": str(p), "size": p.stat().st_size, "tier": tier}
+                    saved_tier = "original" if tier == "original" else "mid-preview"
+                    _record(room, local_id, "image", dup, {"tier": saved_tier, "dedupe": True, "sha256": digest})
+                    return {"ok": True, "kind": "image", "filePath": dup, "size": Path(dup).stat().st_size, "tier": saved_tier, "dedupe": True}
+                saved_tier = "original" if tier == "original" else "mid-preview"
+                p = _record(room, local_id, "image", p, {"tier": saved_tier}); return {"ok": True, "kind": "image", "filePath": str(p), "size": p.stat().st_size, "tier": saved_tier}
+        # 本机已有压缩缓存但暂时没有原件：本次先交付这份可读图，不降级成缩略图，
+        # 也不触发前台点击；以后 _h.dat 落盘后再次点击会先尝试升级再命中这里。
+        if existing:
+            return {"ok": True, "kind": "image", "filePath": existing["filePath"], "size": existing.get("size"), "tier": existing.get("tier") or "mid-preview"}
         # 本机只有缩略图：仅在用户显式点击后，临时切到桌面二用界面点击取原图，随后立即还原桌面与鼠标。
         p = _fetch_original_on_desktop2(db, m, room, local_id, shard, display_name or room)
         _record(room, local_id, "image", p, {"tier": "original-ui-desktop2"})
@@ -304,7 +316,7 @@ def materialize(db, room: str, local_id: int, kind: str, trigger: str, *, shard:
             actual = _file_md5(dst)
             if actual != want:
                 raise AttachmentError("恢复的视频哈希与消息记录不一致")
-            _record(room, local_id, "video", dst, {"md5": actual}); return {"ok": True, "kind": "video", "filePath": str(dst), "size": dst.stat().st_size, "md5": actual}
+            dst = _record(room, local_id, "video", dst, {"md5": actual}); return {"ok": True, "kind": "video", "filePath": str(dst), "size": dst.stat().st_size, "md5": actual}
         p = _inside_inbox(p)
         digest = registry.sha256_file(p) if registry is not None else None
         dup = _reuse_duplicate(digest, exclude=p) if digest else None
@@ -315,7 +327,7 @@ def materialize(db, room: str, local_id: int, kind: str, trigger: str, *, shard:
                 pass
             _record(room, local_id, "video", dup, {"dedupe": True})
             return {"ok": True, "kind": "video", "filePath": dup, "size": Path(dup).stat().st_size, "dedupe": True}
-        _record(room, local_id, "video", p); return {"ok": True, "kind": "video", "filePath": str(p), "size": p.stat().st_size}
+        p = _record(room, local_id, "video", p); return {"ok": True, "kind": "video", "filePath": str(p), "size": p.stat().st_size}
 
     if kind in ("file", "card"):
         title = display_name or ("%s_%s.bin" % (room, local_id))
@@ -354,7 +366,7 @@ def materialize(db, room: str, local_id: int, kind: str, trigger: str, *, shard:
                     src.unlink()
                 except Exception:
                     pass
-        _record(room, local_id, "file", dst, {"name": title or dst.name}); return {"ok": True, "kind": "file", "filePath": str(dst), "size": dst.stat().st_size, "name": title or dst.name}
+        dst = _record(room, local_id, "file", dst, {"name": title or dst.name}); return {"ok": True, "kind": "file", "filePath": str(dst), "size": dst.stat().st_size, "name": title or dst.name}
 
     if kind == "voice":
         p = m.download_voice(room, local_id, save_dir=str(INBOX), shard=shard)

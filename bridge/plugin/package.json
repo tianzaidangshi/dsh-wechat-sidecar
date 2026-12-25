@@ -2,7 +2,7 @@
   "name": "wechat-bridge",
   "version": "1.0.0",
   "private": true,
-  "description": "Two-way WeChat group bridge for the bound DSH lead session: {{INBOUND_GROUP_NAME}} text relay plus wechat_send_file file/image delivery.",
+  "description": "Two-way WeChat <-> DSH bridge: registry-based A/B routing, E/F approval inbox, dual-account text output and echo reconciliation.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -13,6 +13,7 @@
   },
   "files": [
     "index.js",
+    "approval-inbox.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

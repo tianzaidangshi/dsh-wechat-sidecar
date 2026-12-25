@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Dafeyu WeChat bridge",
+    "description": "Connects the single-member WeChat group {{INBOUND_GROUP_NAME}} to the bound DSH lead session: inbound group texts are queued into the bound session, and each normally completed turn's final visible assistant text is sent back to the group. Adds wechat_send_file (bound lead session only, bound group only, files restricted to allowed roots) and read-only wechat_bridge_status. A supervised local Python worker sends through wechatauto and confirms delivery by reading the WeChat database back; the plugin never writes the WeChat database. Disabling the plugin stops the worker and all group relay."
+  }
+}

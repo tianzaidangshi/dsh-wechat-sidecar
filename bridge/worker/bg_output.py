@@ -212,7 +212,18 @@ def send_text_background(text: str, target: str = "{{REPLY_GROUP_NAME}}", room: 
         mode = "mirror"
     if mode == "dedicated":
         from dedicated_output import send_dedicated_text
-        return send_dedicated_text(text, target=target, room=room, account=account, echo_timeout=echo_timeout)
+        # 两个号可能各自有一个同名独立窗；主号也必须按当前登录名解析到自己 PID，不取枚举到的第一个。
+        try:
+            from account_output import account_record, STATUS_DIR
+            import output_window as ow
+            rec = account_record("main")
+            if account != rec.get("dbAccount"):
+                return {"ok": False, "retryable": False, "code": "account_mismatch", "error": "发送账号与主号登记不符，拒绝选窗"}
+            ident = ow.find_account_main_window(str(rec["label"]))
+            return send_dedicated_text(text, target=target, room=room, account=account, echo_timeout=echo_timeout,
+                                       account_id="main", pid=ident["pid"], status_path=STATUS_DIR / "output-window-status.json")
+        except Exception as e:
+            return {"ok": False, "retryable": True, "code": "main_window_identity_unavailable", "error": "主号窗口身份无法唯一核验：%s" % str(e)[:220]}
     allow_switch = (mode == "mirror")
     allow_show = (mode == "mirror")
     try:
@@ -300,21 +311,24 @@ def send_text_background(text: str, target: str = "{{REPLY_GROUP_NAME}}", room: 
             raise BackgroundSendError("主窗临时保护样式未生效，未发送")
         if chat != target and allow_switch:
             # 旧能力恢复：主窗不在 {{REPLY_GROUP_NAME}}。此时输入框已确认无草稿，自动切回目标会话。
-            switched = True
-            _posted_click_session(hwnd, target)
+            clicked = _posted_click_session(hwnd, target)
             # 点击一旦投出，微信可能立刻把自己带到前台；不要等 UIA 复读/校验完再还原，
             # 先把原前台窗口和鼠标位置还回去，把可见占用压到最短。
             _restore_focus_and_cursor(prev_fg, cursor, hwnd)
+            if not clicked:
+                # 目标会话不在当前可见的会话列表（被挤出屏幕/虚拟化未渲染）：直接安全停手。
+                # 不移动窗口、不滚动、不盲搜、不把鼠标坐标投到猜测位置；消息保持待发。
+                return {"ok": False, "retryable": True, "code": "target_session_not_visible",
+                        "error": "隔离锁：目标会话「%s」不在主窗当前可见列表，未移动窗口、未滚动也未盲点；消息保留待发，请手动切到该会话或改用独立模式" % target}
+            switched = True
             deadline = time.time() + 3.0
             while time.time() < deadline and u.current_chat() != target:
                 time.sleep(0.12)
             if u.current_chat() != target:
-                # 兜底：仍在库里的旧 UIA open_chat（会模拟点击并抬起主窗，结束后还原前台/鼠标）。
-                if not u.open_chat(target):
-                    return {"ok": False, "retryable": True, "code": "main_switch_failed", "error": "自动切回「%s」失败（当前=%r），保留待发" % (target, u.current_chat())}
-                time.sleep(0.3)
-            if u.current_chat() != target:
-                return {"ok": False, "retryable": True, "code": "main_switch_failed", "error": "切换后当前会话=%r，不是「%s」，保留待发" % (u.current_chat(), target)}
+                # 投递坐标后仍未切成功时绝不回退 u.open_chat/模拟搜索或猜位置滚动；
+                # 最多等完这个有界窗口就停手，交还前台并保留待发。
+                return {"ok": False, "retryable": True, "code": "main_switch_failed",
+                        "error": "点击后当前会话=%r，不是「%s」；已停止自动切换并保留待发，未滚动或移动窗口" % (u.current_chat(), target)}
             w2 = u._find_main()
             if w2 is not None:
                 u._win = w2

@@ -138,8 +138,14 @@ class ForegroundWriteSession:
     def __enter__(self):
         if not self.allow_foreground:
             raise ForegroundWriteRefused("媒体发送需要显式 allow_foreground=True；后台巡检/自动文字回复不能调用")
-        if _current_desktop_number() != 2:
-            raise ForegroundWriteRefused("隔离锁：当前不在桌面二，拒绝任何会抬微信到前台的媒体操作；不回退、不自动切桌面")
+        try:
+            from send_mode import get_mode
+            if get_mode() == "dedicated":
+                raise ForegroundWriteRefused("独立模式：附件发送需要前台剪贴板与点击，实测会切换桌面并抢焦点；仅支持后台文字，附件请手动发送或切回镜像模式")
+        except ForegroundWriteRefused:
+            raise
+        except Exception:
+            pass
         import win32gui
         # 只读检查主窗当前草稿；不调用 ensure_window / bring_to_front。
         try:

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "accounts": {
+    "main": [
+      { "name": "{{INBOUND_GROUP_NAME}}", "room": "{{INBOUND_ROOM_ID}}" }
+    ],
+    "{{SECOND_ACCOUNT_ID}}": [
+      { "name": "{{REPLY_GROUP_NAME}}", "room": "{{REPLY_ROOM_ID}}" }
+    ]
+  }
+}

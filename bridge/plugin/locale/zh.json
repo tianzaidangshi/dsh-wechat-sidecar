@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "{{INBOUND_GROUP_NAME}}微信通道",
+    "description": "把微信单人群「{{INBOUND_GROUP_NAME}}」接到当前 DSH 总控会话：群里来的文本消息按顺序进入绑定的 lead 会话，lead 每轮正常结束时的最终可见答复自动发回该群；提供 wechat_send_file（仅绑定 lead 会话可调用，只能发往绑定群，文件限允许目录内）与只读的 wechat_bridge_status。由插件守护本机 Python worker，经 wechatauto 发送并用微信数据库回读确认；不写微信数据库、不改 profile。停用插件即停止 worker 与回群行为。"
+  }
+}
