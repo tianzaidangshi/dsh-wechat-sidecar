@@ -6,6 +6,10 @@
 
 **本快照已去除个人账号、wxid、群名/room、DSH sessionId、真实登记表、日志、附件、截图和本机路径；配置里保留的 `{{...}}` 都是故意保留的无效占位符，原样不能工作。**
 
+## 讨论 / Discussions
+
+发布说明与技术文章见 [GitHub Discussions](https://github.com/tianzaidangshi/dsh-wechat-sidecar/discussions)。问题、安装记录和功能建议欢迎在那里回复；首篇为 [dsh-wechat-sidecar v2.3: a local WeChat 4.x <-> DeepSeek Harness bridge and sidebar dock](https://github.com/tianzaidangshi/dsh-wechat-sidecar/discussions/1)。
+
 ---
 
 ## 它能做什么
